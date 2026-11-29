@@ -53,7 +53,7 @@ from make_pet import BASE_X, BASE_Y, CW, FEET_Y, FH, HAND, WHALE_FACE, Cell, Fac
 FIG = (CW, BASE_Y + FH)       # a figure fills the cell down to the GIF frame's bottom: put() leaves it where it is
 TALL = 537                    # the whale girl from her hat to her soles, at full scale
 SOLES = FEET_Y + 4            # where her soles stand (her shadow's middle is FEET_Y)
-MX, MT, MB = 160, 120, 80     # room around the figure while she is worked on: her move reaches beyond it
+MX, MT, MB = 400, 360, 160    # room around the figure while she is worked on: her move reaches beyond it
 ANCHOR = 15                   # frames (odd) over which her sideways drift is smoothed before she is moved back
 CANVAS = (FIG[0] + 2 * MX, FIG[1] + MT + MB)
 FADE = 40                     # pixels over which she fades out at the cell's top and sides and the video's edge
@@ -67,8 +67,20 @@ SOLID = 0.98                  # alpha from which a pixel is solid...
 NEAR = 4                      # ...and pixels from anything solid: a see-through edge further out is a shadow or a glow;
 DIM = 110                     # a shadow if no channel of its own colour is brighter than this...
 FAINT = 0.35                  # ...and a glow fainter than this is light on the backdrop, not hers: it fades out
+WARM = 60                     # red above blue by this much: yellow or gold, whose green is its own (keyed())
 EASE = 6                      # frames over which she is lowered onto the ground she sits on, and lifted off it again
 WARP = 1                      # how frames are laid on the canvas (params.json: a new way makes RIFE's frames again)
+REACH = 0.03                  # alpha from which a pixel of her move counts as reaching that far (its room)
+ROOM_STEP = 4                 # room comes in whole points (density 2) of whole part map pixels (a quarter)
+ROOM_PAD = 8                  # pixels of room past the furthest she reaches
+IDLE_SECONDS = 4.0             # her idle video; no frames are put in between
+IDLE_ROUND = 30.0             # seconds of a round of her idle: the video once, then only a breath (idle_pick)
+BREATH = 5                    # frames from either end of the idle video (the least moving ones) she breathes on
+BREATH_SECONDS = 4.4          # one breath: a lean one way and back, then the other way and back
+EACH_SIGMA = 8.0              # frames over which colour_each smooths its curves (no flicker from frame to frame)
+IDLE_MOST = 90                # frames of it kept: 18 pictures, and the props of "waiting" 3 more: a Mac keeps the 21
+                              # a looping state plays decoded (7.9 MB each), so no more than the whale girl's states
+CURVE_STEPS = 64              # quantiles a colour channel is matched at (match_colours)
 
 
 @dataclass(frozen=True)
@@ -162,7 +174,8 @@ def keyed(rgb: np.ndarray, bg: np.ndarray, glow: bool = True) -> tuple[np.ndarra
     backdrop's light on her edge, and in the glow round a snowball, which turns white-blue again. A see-through pixel
     more than NEAR pixels from anything solid is a shadow on the ground (which looks just like the edge of her dark
     hair) when it is dim, and goes; when it is bright it is a glow, of which only the stronger part stays (the light
-    it throws on the backdrop goes), and none of it unless `glow`."""
+    it throws on the backdrop goes), and none of it unless `glow`. On green, a warm pixel (yellow, gold) keeps most
+    of its green: capped at the mean of red and blue, a yellow spark came out orange."""
     f = rgb.astype(np.float32)
     b = np.asarray(bg, np.float32)
     lead = b > b.mean()
@@ -179,7 +192,11 @@ def keyed(rgb: np.ndarray, bg: np.ndarray, glow: bool = True) -> tuple[np.ndarra
     alpha = 1 - np.clip((share - KEY[0]) / (KEY[1] - KEY[0]), 0, 1)
     fg = (f - share[..., None] * plate) / np.clip(1 - share, 0.05, 1)[..., None]
     if lead.sum() == 1:
-        fg[..., lead] = np.minimum(fg[..., lead], fg[..., ~lead].mean(-1, keepdims=True))
+        limit = fg[..., ~lead].mean(-1, keepdims=True)
+        if lead[1]:  # green: yellow and gold are red and green, and keep their green (no orange sparks or trims)
+            warm = (fg[..., 0] - fg[..., 2] > WARM)[..., None]
+            limit = np.where(warm, np.maximum(limit, 0.9 * fg[..., :1]), limit)
+        fg[..., lead] = np.minimum(fg[..., lead], limit)
     else:
         fg[..., lead] -= np.maximum(above(fg), 0)[..., None]
     fg = np.clip(fg, 0, 255)
@@ -188,6 +205,64 @@ def keyed(rgb: np.ndarray, bg: np.ndarray, glow: bool = True) -> tuple[np.ndarra
     alpha[far & dim] = 0
     alpha[far & ~dim] = np.clip((alpha[far & ~dim] - FAINT) / (1 - FAINT), 0, 1)
     return fg, alpha
+
+
+def colour_curves(rgb: np.ndarray, alpha: np.ndarray, target: Image.Image) -> np.ndarray:
+    """A curve per channel (a 256 x 3 lookup) that gives her colours in a video frame (rgb and its alpha from keyed)
+    those of `target`, her figure as she should look (her standing picture, or the default outfit's front figure):
+    the channel's quantiles over her solid pixels in one matched to those in the other. Seedance shades a whole video
+    darker and warmer than the picture it starts from; the default outfit's move came out darker than the outfit
+    itself. Past the quantiles at either end a curve goes on at the slope of one, so the backdrop stays a backdrop."""
+    t = np.asarray(target.convert("RGBA"))
+    src, dst = rgb[alpha > SOLID].astype(float), t[..., :3][t[..., 3] > 250].astype(float)
+    if len(src) < 1000 or len(dst) < 1000:
+        raise ValueError("too little of her to match colours on")
+    qs = np.linspace(0, 100, CURVE_STEPS + 1)
+    lut = np.empty((256, 3))
+    for c in range(3):
+        xs, ys = np.percentile(src[:, c], qs), np.percentile(dst[:, c], qs)
+        xs = np.maximum.accumulate(xs) + np.arange(len(xs)) * 1e-6  # strictly rising, for np.interp
+        xs = np.concatenate([[xs[0] - 255], xs, [xs[-1] + 255]])
+        ys = np.concatenate([[ys[0] - 255], ys, [ys[-1] + 255]])
+        lut[:, c] = np.interp(np.arange(256), xs, ys)
+    return np.clip(ndimage.gaussian_filter1d(lut, 2.0, axis=0, mode="nearest"), 0, 255).round().astype(np.uint8)
+
+
+def colour_each(cuts: Iterator[tuple[np.ndarray, np.ndarray]], target: Image.Image) -> list[np.ndarray]:
+    """A curve per frame of her move (colour_curves on its own keyed pixels), smoothed over EACH_SIGMA frames: a
+    video whose middle Seedance lit and shaded otherwise than its first and last frame (the maid's dance went
+    magenta and warm while she stood blue at either end) is matched frame by frame, not by one curve."""
+    luts = []
+    for i, (fg, alpha) in enumerate(cuts):
+        try:
+            luts.append(colour_curves(fg, alpha * her_piece(alpha), target).astype(float))
+        except ValueError as e:
+            raise ValueError(f"frame {i} of her move: {e}") from e
+    luts = np.stack(luts)
+    luts = ndimage.gaussian_filter1d(luts, EACH_SIGMA, axis=0, mode="nearest")
+    return list(np.clip(luts, 0, 255).round().astype(np.uint8))
+
+
+def her_piece(alpha: np.ndarray) -> np.ndarray:
+    """1 on the biggest solid piece (her), 0 elsewhere: snowballs, sparks and mist are left out of colour_each, or a
+    frame full of white snowballs would have its whites pulled down to her picture's few."""
+    lab, n = ndimage.label(alpha > SOLID)
+    if not n:
+        return np.zeros_like(alpha)
+    return (lab == 1 + int(np.argmax(ndimage.sum(np.ones_like(alpha), lab, range(1, n + 1))))).astype(alpha.dtype)
+
+
+def recoloured(rgb: np.ndarray, lut: np.ndarray) -> np.ndarray:
+    return np.stack([lut[rgb[..., c], c] for c in range(3)], -1)
+
+
+def matched(on: list[np.ndarray], ref: np.ndarray, target: Image.Image, o: Outfit) -> tuple[list[np.ndarray], str]:
+    """The video's frames on the canvas with her colours matched to `target` (colour_curves), from the frame `ref`
+    where she stands as she does there; and the curves' digest (params.json: other curves, other RIFE frames)."""
+    lut = colour_curves(*keyed(ref, backdrop_of(ref), o.glow), target)
+    gain = lut.astype(int) - np.arange(256)[:, None]
+    print(f"  colours matched to her picture: mid-tones {gain[64:192].mean(0).round(1)} (R, G, B)", flush=True)
+    return [recoloured(f, lut) for f in on], hashlib.sha256(lut.tobytes()).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------- placing her
@@ -300,19 +375,57 @@ def anchors(spots: list[tuple[float, float]], home: float, ground: float,
             for x, r, d in zip(smooth, ramp, down, strict=True)]
 
 
-def figure(fg: np.ndarray, alpha: np.ndarray, inside: np.ndarray, move: tuple[int, int] = (0, 0)) -> Image.Image:
-    """Her figure (FIG, RGBA) out of a keyed canvas frame, moved by `move`: faded where the cell ends above her and
-    beside her and where the video's picture ends (not under her feet, where the cell ends 15 pixels below her
-    soles)."""
-    x0, y0 = MX - move[0], MT - move[1]
-    window = (slice(y0, y0 + FIG[1]), slice(x0, x0 + FIG[0]))
+Room = tuple[int, int, int, int]  # pixels round the cell: left, top, right, bottom (pet.json's "room")
+NO_ROOM: Room = (0, 0, 0, 0)
+ALL_CUT = (True, True, True)      # the cell's top, left and right end her figure: she fades out there
+
+
+def figure(fg: np.ndarray, alpha: np.ndarray, inside: np.ndarray, move: tuple[int, int] = (0, 0),
+           room: Room = NO_ROOM, cut: tuple[bool, bool, bool] = ALL_CUT) -> Image.Image:
+    """Her figure (FIG and `room` round it, RGBA) out of a keyed canvas frame, moved by `move`: faded where the video's
+    picture ends, and where the frame ends above her and beside her where `cut` says (top, left, right: the cell
+    without room; with room, only a side where she reaches further than the room could go). Never under her feet,
+    where the cell ends 15 pixels below her soles: the ground goes on."""
+    left, top, right, bottom = room
+    x0, y0 = MX - move[0] - left, MT - move[1] - top
+    window = (slice(y0, y0 + FIG[1] + top + bottom), slice(x0, x0 + FIG[0] + left + right))
     f, a = fg[window], alpha[window]
-    edge = np.pad(inside[window] > 0.99, ((1, 0), (1, 1)))  # outside the cell above her and beside her...
-    edge = np.vstack([edge, edge[-1:]])  # ...but the ground under her goes on
-    room = ndimage.distance_transform_edt(edge)[1:-1, 1:-1]
-    a = a * np.clip(room / FADE, 0, 1)
+    edge = inside[window] > 0.99
+    edge = np.vstack([np.full((1, edge.shape[1]), not cut[0]), edge, edge[-1:]])  # the ground under her goes on
+    edge = np.hstack([np.full((edge.shape[0], 1), not cut[1]), edge, np.full((edge.shape[0], 1), not cut[2])])
+    if not edge.all():  # all True: nothing ends near her (the EDT would measure from a corner outside)
+        a = a * np.clip(ndimage.distance_transform_edt(edge)[1:-1, 1:-1] / FADE, 0, 1)
     a[a < 0.02] = 0
     return Image.fromarray(np.dstack([f, a * 255]).round().astype(np.uint8), "RGBA")
+
+
+def reach(alpha: np.ndarray, inside: np.ndarray) -> tuple[int, int, int, int] | None:
+    """How far her move reaches in a keyed canvas frame: the box (x0, y0, x1, y1) of what is more than a trace,
+    inside the video's picture (past its edge the canvas carries the edge on, faint streaks of nothing)."""
+    ys, xs = np.nonzero((alpha > REACH) & (inside > 0.99))
+    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1) if len(xs) else None
+
+
+def room_for(boxes: list, moves: list[tuple[int, int]]) -> tuple[Room, tuple[bool, bool, bool]]:
+    """The room round the cell that holds all of her move (each frame's reach, `boxes`, moved by `moves`), ROOM_PAD
+    more, in whole ROOM_STEPs; at most what the canvas has round the cell in every frame. And which sides (top, left,
+    right) had to stop short of her: she fades out there."""
+    need, have = [0, 0, 0, 0], [1 << 30] * 4
+    for box, (mx, my) in zip(boxes, moves, strict=True):
+        cx, cy = MX - mx, MT - my  # where the cell's corner is on the canvas in this frame
+        have = [min(have[0], cx), min(have[1], cy), min(have[2], CANVAS[0] - cx - FIG[0]),
+                min(have[3], CANVAS[1] - cy - FIG[1])]
+        if box:
+            x0, y0, x1, y1 = box
+            need = [max(need[0], cx - x0), max(need[1], cy - y0), max(need[2], x1 - cx - FIG[0]),
+                    max(need[3], y1 - cy - FIG[1])]
+    room, short = [], []
+    for n, h in zip(need, have, strict=True):
+        want = -(-(n + ROOM_PAD) // ROOM_STEP) * ROOM_STEP if n > 0 else 0
+        fits = h // ROOM_STEP * ROOM_STEP
+        room.append(min(want, fits))
+        short.append(n > fits)
+    return tuple(room), (short[1], short[0], short[2])
 
 
 def front_of(folder: Path) -> Image.Image:
@@ -412,11 +525,13 @@ def blank_eyes(stand: Image.Image, face: Face) -> Image.Image:
     return Image.fromarray(rgba, "RGBA")
 
 
-def parts_of(fig: Image.Image, o: Outfit) -> np.ndarray:
-    """Head above her neck, feet below her hem, body between, the face as an ellipse round her eyes."""
+def parts_of(fig: Image.Image, o: Outfit, room: Room = NO_ROOM) -> np.ndarray:
+    """Head above her neck, feet below her hem, body between, the face as an ellipse round her eyes (a figure with
+    room round the cell: measured from the cell's corner inside it)."""
     a = np.asarray(fig.getchannel("A")) > 40
     h, w = a.shape
     yy, xx = np.mgrid[0:h, 0:w]
+    yy, xx = yy - room[1], xx - room[0]
     out = np.zeros((h, w), np.uint8)
     out[a & (yy < o.neck)] = mp.HEAD
     out[a & (yy >= o.neck) & (yy < o.hem)] = mp.BODY
@@ -448,13 +563,29 @@ def head_middle(fig: Image.Image) -> float:
 
 
 def show_in(c: Cell, fig: Image.Image, o: Outfit, soles: float = SOLES) -> Cell:
-    """A frame of her move in the cell: she is kept over her feet (anchors), so her shadow stays between them."""
-    c.shadow(lift_of(fig, soles))
-    c.put(Figure(fig, Image.fromarray(parts_of(fig, o), "L")))
+    """A frame of her move in the cell (and its room, as big as the figure): she is kept over her feet (anchors), so
+    her shadow stays between them."""
+    c.shadow(lift_of(fig, soles + c.room[1]))
+    c._paste(Figure(fig, Image.fromarray(parts_of(fig, o, c.room), "L")), 0, 0)
     return c
 
 
-def build(o: Outfit, stand: Image.Image, show: list[Image.Image]) -> Plan:
+def idle_pick(n: int) -> list[int]:
+    """Which of her n idle frames each step of a round of her idle shows (60 a second, IDLE_ROUND seconds): the
+    video once (she sways, tilts her head, smiles), then only a breath for the rest of the round, slowly to and fro
+    on the BREATH frames at either end of the video (the least moving ones, which meet where the video loops)."""
+    moving = round(IDLE_SECONDS * mp.FPS)
+    pick = [i * n // moving for i in range(moving)]
+    one = list(range(BREATH + 1))
+    other = [(n - k) % n for k in range(BREATH + 1)]
+    breath = one + one[-2:0:-1] + other + other[-2:0:-1]  # 0..5..1, 0, n-1..n-5..n-1
+    quiet = round(IDLE_ROUND * mp.FPS) - moving
+    rounds = max(1, round(quiet / (BREATH_SECONDS * mp.FPS)))
+    return pick + [breath[i * rounds * len(breath) // quiet % len(breath)] for i in range(quiet)]
+
+
+def build(o: Outfit, stand: Image.Image, show: list[Image.Image], room: Room = NO_ROOM,
+          idle: list[Image.Image] | None = None) -> Plan:
     plan = Plan()
     front = Figure(stand, Image.fromarray(parts_of(stand, o), "L"))
     eyes = {"front": front}
@@ -463,37 +594,57 @@ def build(o: Outfit, stand: Image.Image, show: list[Image.Image]) -> Plan:
         eyes[style] = Figure(mp.drawn_eyes(blank.copy(), style, o.face), front.parts)
     Cell.hand, Cell.feet_x, Cell.head_x = o.hand, o.feet, head_middle(stand)
 
-    # One breath and a little sway, 2.3 s there and back at 30 frames a second (a slow move looks the same and costs
-    # half). The way back is the way there backwards, so only that is stored: a state over it plays fewer pictures,
-    # which a Mac keeps decoded at 7.9 MB each.
-    def sway_clip(c, t):  # t: 0 to 1 on the way there
-        k = math.cos(math.pi * t)
-        c.shadow(0, 1 + 0.01 * k)
-        c.put(front, 2.5 * k, 0, 1 + 0.006 * k, 1 - 0.011 * k)
+    if idle:  # her idle video, IDLE_SECONDS round and round: she breathes, sways, tilts her head, blinks
+        figures = [Figure(f, Image.fromarray(parts_of(f, o), "L")) for f in idle]
 
-    plan.add_clip("sway", 1.2, sway_clip, fps=30)
-    n = plan.clip_frames["sway"]
-    there_and_back = [*range(n), *range(n - 2, 0, -1)]
-    stand_pick = [there_and_back[i // 2] for i in range(2 * len(there_and_back))]  # 60 steps a second
-    mp.everyday(plan, eyes, stand_pick, stand_pick, beats=2)  # 2.3 s a sway: the props keep the whale girl's pace
+        def idle_clip(c, t):
+            c.shadow()
+            c.put(figures[round(t * len(figures)) % len(figures)])
+
+        n = len(idle)
+        plan.add_clip("sway", IDLE_SECONDS, idle_clip, fps=n / IDLE_SECONDS)
+        stand_pick = idle_pick(n)
+        # holding up a new mail or sending one: a gentle rock on her first second, there and back (few pictures)
+        first = round(n / IDLE_SECONDS)
+        there_and_back = [*range(first), *range(first - 2, 0, -1)]
+        rock = [there_and_back[i * len(there_and_back) // (2 * mp.FPS)] for i in range(2 * mp.FPS)]
+        beats = max(1, round(IDLE_ROUND / 1.25))  # the props keep the whale girl's pace (her turn: 1.25 s)
+        rock_beats = max(1, round(len(rock) / mp.FPS / 1.25))  # the envelope's rock is 2 s, not a round
+    else:
+        # One breath and a little sway, 2.3 s there and back at 30 frames a second (a slow move looks the same and
+        # costs half). The way back is the way there backwards, so only that is stored: a state over it plays fewer
+        # pictures, which a Mac keeps decoded at 7.9 MB each.
+        def sway_clip(c, t):  # t: 0 to 1 on the way there
+            k = math.cos(math.pi * t)
+            c.shadow(0, 1 + 0.01 * k)
+            c.put(front, 2.5 * k, 0, 1 + 0.006 * k, 1 - 0.011 * k)
+
+        plan.add_clip("sway", 1.2, sway_clip, fps=30)
+        n = plan.clip_frames["sway"]
+        there_and_back = [*range(n), *range(n - 2, 0, -1)]
+        stand_pick = [there_and_back[i // 2] for i in range(2 * len(there_and_back))]  # 60 steps a second
+        rock = stand_pick
+        beats = rock_beats = 2  # 2.3 s a sway: the props keep the whale girl's pace
+    mp.everyday(plan, eyes, stand_pick, rock, beats=beats, rock_beats=rock_beats)
 
     def show_frame(c, t):
         show_in(c, show[min(len(show) - 1, round(t * len(show)))], o)
 
-    plan.own("show", len(show) / SHOW_FPS, fps=SHOW_FPS)(show_frame)
+    plan.own("show", len(show) / SHOW_FPS, fps=SHOW_FPS, room=room)(show_frame)
     return plan
 
 
-def add_show(out: Path, o: Outfit, show: list[Image.Image], soles: float, previews: Path | None):
+def add_show(out: Path, o: Outfit, show: list[Image.Image], soles: float, room: Room, previews: Path | None):
     """Her move added to the default outfit's folder (make_pet.py's): show.<k>.png and its entry in pet.json, made
     beside it first (as write_pet does): the old move stays until the new one is all there."""
     Cell.hand, Cell.feet_x = o.hand, o.feet
     new = out.parent / f".{out.name}.show"
     shutil.rmtree(new, ignore_errors=True)
     new.mkdir()
-    meta = mp.save_frames(new, "show", [show_in(Cell(), f, o, soles) for f in show])
+    meta = mp.save_frames(new, "show", [show_in(Cell(room), f, o, soles) for f in show])
     pet = json.loads((out / "pet.json").read_text(encoding="utf-8"))
-    pet["kolmail"]["states"]["show"] = {**meta, "fps": SHOW_FPS, "codex": mp.CODEX["show"]}
+    pet["kolmail"]["states"]["show"] = {**meta, "fps": SHOW_FPS, "codex": mp.CODEX["show"],
+                                        **({"room": list(room)} if any(room) else {})}
     # bytes: write_text would end it with CRLF on Windows, and the repository is all LF
     (new / "pet.json").write_bytes((json.dumps(pet, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
     for old in out.glob("show.*.png"):
@@ -544,26 +695,54 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def laid_out(video: Path, o: Outfit, front: Image.Image | None) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
-    """The video's frames on the canvas, her standing frame where she should stand (laid over `front`, the default
-    outfit's figure, when only her move is made), with the similarity used and where the picture reaches."""
+def laid_out(video: Path, o: Outfit, front: Image.Image | None, last: bool = True
+             ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
+    """The video's frames on the canvas, her standing frame where she should stand (laid over `front`, her standing
+    figure, when there is one: the video's last frame, or its first one when not `last`), with the similarity used
+    and where the picture reaches."""
     frames = list(video_frames(video))  # 1080p for a few seconds: dropped once she is on the canvas
-    print(f"{len(frames)} frames of {frames[0].shape[1]}x{frames[0].shape[0]}", flush=True)
-    if front is not None:  # the video's last frame: she stands there as she does in it
-        target, ref = stance(np.asarray(front.getchannel("A"), np.float32) / 255), frames[-1]
+    print(f"{video.name}: {len(frames)} frames of {frames[0].shape[1]}x{frames[0].shape[0]}", flush=True)
+    if front is not None:  # she stands there as she does in it
+        target, ref = stance(np.asarray(front.getchannel("A"), np.float32) / 255), frames[-1 if last else 0]
     else:
         target, ref = (SOLES - o.tall, SOLES, CW / 2 + o.shift), frames[0]
     place = placing(keyed(ref, backdrop_of(ref))[1], target)
-    first, last = (stance(keyed(f, backdrop_of(f))[1]) for f in (frames[0], frames[-1]))
-    print(f"  her height first {first[1] - first[0]:.0f}, last {last[1] - last[0]:.0f} pixels "
+    first, end = (stance(keyed(f, backdrop_of(f))[1]) for f in (frames[0], frames[-1]))
+    print(f"  her height first {first[1] - first[0]:.0f}, last {end[1] - end[0]:.0f} pixels "
           f"(a camera that moved: very different)", flush=True)
     return [on_canvas(f, place) for f in frames], place, reach_of(frames[0], place)
 
 
+def stand_from(picture: Path, o: Outfit) -> Image.Image:
+    """Her standing figure (FIG, RGBA) from a picture of her on a plain backdrop (the one her videos start from):
+    as tall as the whale girl, her feet where hers are."""
+    rgb = np.asarray(Image.open(picture).convert("RGB"))
+    place = placing(keyed(rgb, backdrop_of(rgb))[1], (SOLES - o.tall, SOLES, CW / 2 + o.shift))
+    canvas = on_canvas(rgb, place)
+    return figure(*keyed(canvas, backdrop_of(canvas), o.glow), reach_of(rgb, place))
+
+
+def idle_of(video: Path, o: Outfit, front: Image.Image) -> tuple[list[Image.Image], str]:
+    """Her idle figures (FIG, RGBA) from a video that starts and ends on her standing picture (Seedance's first and
+    last frame): each frame as it is, at the video's rate, her colours matched to her standing figure; the last frame
+    left out, as it is the first one again; no more than IDLE_MOST of them, evenly picked (90 of 96 at 24 a
+    second: 22.5 a second, which a slow breath and sway do not show). And the colour curves' digest."""
+    on, _, inside = laid_out(video, o, front, last=False)
+    on, curves = matched(on, on[0], front, o)
+    on = on[:-1]
+    keep = min(len(on), IDLE_MOST)
+    on = [on[i * len(on) // keep] for i in range(keep)]
+    figures = [figure(*keyed(f, backdrop_of(f), o.glow), inside) for f in on]
+    print(f"  idle: {len(figures)} frames, {IDLE_SECONDS:.2f} s round", flush=True)
+    return figures, curves
+
+
 def her_move(on: list[np.ndarray], rate: float, o: Outfit, front: Image.Image | None, soles: float,
-             inside: np.ndarray, rife: Path, work: Path) -> list[Image.Image]:
+             inside: np.ndarray, rife: Path, work: Path, trimmed: int = 0, each: bool = False
+             ) -> tuple[list[Image.Image], Room]:
     """Her move's figures, SHOW_FPS a second: (from her front figure to the video's first frame,) the video, and
-    from its last frame back to where she started; kept over her feet and on her ground (anchors)."""
+    from its last frame back to where she started; kept over her feet and on her ground (anchors). They are as big
+    as the cell and the room her move needs round it (room_for): the window grows by as much while it plays."""
     home = on_backdrop(front, backdrop_of(on[-1])) if front is not None else on[0]
     parts = [("main", on, round((len(on) - 1) / rate * SHOW_FPS)), ("back", [on[-1], home], round(BACK * SHOW_FPS))]
     if front is not None:
@@ -577,12 +756,30 @@ def her_move(on: list[np.ndarray], rate: float, o: Outfit, front: Image.Image | 
         rgb = np.asarray(Image.open(path).convert("RGB"))
         return keyed(rgb, backdrop_of(rgb), o.glow)
 
-    spots = [spot(cut(s)[1]) for s in shown]
+    spots, boxes = [], []
+    if each and front is not None:  # colours matched frame by frame (colour_each): a curve per frame first
+        luts = colour_each((cut(s) for s in shown), front)  # one frame at a time: 200 of them do not fit
+
+        def cut_of(i: int) -> tuple[np.ndarray, np.ndarray]:
+            fg, alpha = cut(shown[i])
+            return recoloured(np.clip(fg, 0, 255).round().astype(np.uint8), luts[i]), alpha
+    else:
+        def cut_of(i: int) -> tuple[np.ndarray, np.ndarray]:
+            return cut(shown[i])
+    for i in range(len(shown)):
+        alpha = cut(shown[i])[1]  # the colours do not change where she is
+        spots.append(spot(alpha))
+        boxes.append(reach(alpha, inside))
     xs = [x for x, _ in spots]
     print(f"  her drift across: {min(xs) - xs[0]:+.0f} to {max(xs) - xs[0]:+.0f} pixels", flush=True)
-    sit = tuple(round(t * SHOW_FPS) for t in o.sit) if o.sit else None
+    lead = round(LEAD * SHOW_FPS) if front is not None else 0  # o.sit counts from the video's first frame
+    sit = tuple(lead + round((t - trimmed / rate) * SHOW_FPS) for t in o.sit) if o.sit else None
     moves = anchors(spots, xs[0], MT + soles, sit)
-    return [figure(*cut(s), inside, move) for s, move in zip(shown, moves, strict=True)]
+    room, short = room_for(boxes, moves)
+    cut_short = [side for side, c in zip(("top", "left", "right"), short, strict=True) if c]
+    print(f"  room round the cell (left, top, right, bottom): {room}"
+          + (f", cut short at the {' and '.join(cut_short)}" if cut_short else ""), flush=True)
+    return [figure(*cut_of(i), inside, move, room, short) for i, move in enumerate(moves)], room
 
 
 def main():
@@ -592,38 +789,59 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("--rife", type=Path, required=True)
     p.add_argument("--work", type=Path, required=True)
+    p.add_argument("--stand", type=Path, help="her standing picture the videos start from (not the default outfit)")
+    p.add_argument("--idle", type=Path, help="a video of her idling, first and last frame her standing picture")
+    p.add_argument("--trim", type=int, nargs=2, default=(0, 0), metavar=("START", "END"),
+                   help="frames of the video left out at its start and its end (she stands still there, then the "
+                        "move cuts in: RIFE goes from her standing figure to where the move is)")
+    p.add_argument("--each", action="store_true",
+                   help="match her colours frame by frame (a video lit otherwise in its middle than at its ends)")
     p.add_argument("--measure", action="store_true")
     p.add_argument("--previews", type=Path)
     args = p.parse_args()
     o = OUTFITS[args.outfit]
-    if o.into and args.measure:
-        p.error(f"{args.outfit} is make_pet.py's outfit, measured there: --measure is for a new one")
+    if o.into and (args.measure or args.stand or args.idle):
+        p.error(f"{args.outfit} is make_pet.py's outfit: only its move is made here")
+    if args.idle and not args.stand:
+        p.error("--idle needs --stand: the idle video starts and ends on her standing picture")
     work = args.work / args.outfit
     work.mkdir(parents=True, exist_ok=True)
 
-    front = front_of(args.out) if o.into else None
+    front = front_of(args.out) if o.into else stand_from(args.stand, o) if args.stand else None
     soles = stance(np.asarray(front.getchannel("A"), np.float32) / 255)[1] if front is not None else SOLES
     on, place, inside = laid_out(args.video, o, front)
-    fresh(work, {"video": digest(args.video), "place": np.round(place, 4).tolist(), "canvas": [MX, MT, MB],
-                 "warp": WARP, "fps": SHOW_FPS, "lead": LEAD, "back": BACK,
-                 "front": digest(args.out / "clip-sway.0.png") if o.into else None})
+    start, end = args.trim
+    if (start or end) and front is None:
+        p.error("--trim needs her standing figure to go from and back to (--stand, or the default outfit)")
+    curves = None
+    if front is not None:  # her colours as in her picture (its last frame): Seedance shades a video darker
+        on, curves = matched(on, on[-1], front, o)
+    on = on[start:len(on) - end]
+    fresh(work, {"video": digest(args.video), "trim": list(args.trim),
+                 "place": np.round(place, 4).tolist(), "canvas": [MX, MT, MB],
+                 "warp": WARP, "fps": SHOW_FPS, "lead": LEAD, "back": BACK, "curves": curves,
+                 "front": digest(args.out / "clip-sway.0.png") if o.into else
+                 digest(args.stand) if args.stand else None})
     if not o.into:
-        stand = figure(*keyed(on[0], backdrop_of(on[0]), o.glow), inside)
+        stand = front if front is not None else figure(*keyed(on[0], backdrop_of(on[0]), o.glow), inside)
         stand.save(work / "stand.png")
         gridded(stand).save(work / "stand-grid.png")
         if args.measure or not (o.face and o.hand and o.neck and o.hem):
             print("measure her face, hand, feet, neck and hem on", work / "stand-grid.png")
             return
 
-    show = her_move(on, video_rate(args.video), o, front, soles, inside, args.rife, work)
+    show, room = her_move(on, video_rate(args.video), o, front, soles, inside, args.rife, work, start, args.each)
+    del on
     if o.into:
-        add_show(args.out, o, show, soles, args.previews)
+        add_show(args.out, o, show, soles, room, args.previews)
         return
-    plan = build(o, stand, show)
+    idle = idle_of(args.idle, o, front)[0] if args.idle else None
+    plan = build(o, stand, show, room, idle)
     mp.write_pet(args.out, plan, {"id": o.id, "displayName": "鲸鱼娘", "outfit": o.outfit,
                                   "description": o.description},
                  str(args.previews) if args.previews else None)
-    print(json.dumps({"outfit": o.outfit, "show_frames": len(show)}, ensure_ascii=False))
+    print(json.dumps({"outfit": o.outfit, "show_frames": len(show), "room": room,
+                      "idle_frames": len(idle) if idle else None}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

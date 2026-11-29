@@ -10,6 +10,10 @@ Two layouts are read from pet/<name>/pet.json:
   Small pictures because Tk (the Mac) takes seconds to decode a tall one, and only a fraction of that for its parts.
   "density" pixels of the pictures make one point on the screen (2: sharp on a Mac's Retina screen, where one point
   is two pixels); the cell, the boxes and the part maps' scale are in the pictures' pixels.
+  A state with frames of its own may have "room": [left, top, right, bottom], pixels of picture round the cell (her
+  move swinging a sword or a ring of snowballs further out than the cell reaches). Its frames are that much bigger,
+  the cell where it always is inside them, and the window grows by as much for as long as the state shows, her
+  feet staying where they are. Whole points, and none on a state that plays a clip or has props.
 - A plain Codex pet: one sprite sheet, 192x208 cells, rows idle / running-right / running-left / waving / jumping /
   failed / waiting / running / review. No part map: a click anywhere opens KOL Mail.
 KOL Mail's state names are mapped onto whatever the pet has (FALLBACK). A pet.json that does not add up is refused
@@ -33,6 +37,8 @@ CODEX_ROWS = [  # (state, frames, durations) of the Codex v1 atlas
     ("review", 6, [150] * 5 + [280]),
 ]
 MAX_FRAMES = 3600  # a minute at 60 a second: far more than any state needs
+MAX_ROOM = 1024    # pixels of room on any side of the cell: a sword's reach, not a screen's
+NO_ROOM = (0, 0, 0, 0)
 
 # what to show when a pet lacks a state, tried in order
 FALLBACK = {
@@ -78,6 +84,7 @@ class State:
     pick: tuple[int, ...] | None = None       # which frame of the layer at each step (None: 0, 1, 2...)
     overlay: Layer | None = None              # props drawn on top
     overlay_pick: tuple[int, ...] | None = None
+    room: tuple[int, int, int, int] = NO_ROOM  # pixels of its frames round the cell: left, top, right, bottom
 
     @property
     def frames(self) -> int:
@@ -132,6 +139,20 @@ class Sprites:
     def get(self, state: str) -> State:
         return self.states[self.resolve(state)]
 
+    def cell_of(self, st: State) -> tuple[int, int]:
+        """A frame of this state in the pictures, in pixels: the cell and the room round it."""
+        left, top, right, bottom = st.room
+        return self.cell[0] + left + right, self.cell[1] + top + bottom
+
+    def room_shown(self, st: State, size: tuple[int, int]) -> tuple[int, int, int, int]:
+        """The state's room (left, top, right, bottom) in pixels of a window that shows the cell at `size`: as far
+        out as the room is drawn there, so a frame with room lines up with one without, a pixel either way."""
+        if st.room == NO_ROOM:
+            return NO_ROOM
+        kx, ky = size[0] / self.cell[0], size[1] / self.cell[1]
+        left, top, right, bottom = st.room
+        return round(left * kx), round(top * ky), round(right * kx), round(bottom * ky)
+
     @property
     def touchable(self) -> bool:
         return bool(self.part_names)
@@ -150,12 +171,14 @@ class Sprites:
         return most
 
     def part_lookups(self, state: str, step: int, x: float, y: float) -> list[tuple[Path, int, int]]:
-        """Where to read the part at (x, y) of a state's step (cell coordinates): the props on top first, then the
-        character. Empty when the pet has no part map there."""
+        """Where to read the part at (x, y) of a state's step (cell coordinates, negative or past the cell in its
+        room): the props on top first, then the character. Empty when the pet has no part map there."""
         st = self.get(state)
-        if not (0 <= x < self.cell[0] and 0 <= y < self.cell[1]):
+        x, y = x + st.room[0], y + st.room[1]
+        cw, ch = self.cell_of(st)
+        if not (0 <= x < cw and 0 <= y < ch):
             return []
-        pw, ph = self.cell[0] // self.part_scale, self.cell[1] // self.part_scale
+        pw, ph = cw // self.part_scale, ch // self.part_scale
         px, py = min(pw - 1, int(x // self.part_scale)), min(ph - 1, int(y // self.part_scale))
         out = []
         for layer, frame in ((st.overlay, st.over_frame(step) if st.overlay else 0), (st.layer, st.base_frame(step))):
@@ -228,6 +251,8 @@ def _kolmail(folder: Path, km: dict, name: str) -> Sprites:
     if cell[0] % density or cell[1] % density:
         raise ValueError("the cell is not a whole number of points")
     clips = {key: _layer(folder, spec) for key, spec in (km.get("clips") or {}).items()}
+    parts = km.get("parts") or {}
+    part_scale = _count(parts.get("scale", 1), 1, 8, "part scale")
     states = {}
     for key, s in km["states"].items():
         steps = _count(s.get("frames"), 1, MAX_FRAMES, "frames")
@@ -245,10 +270,29 @@ def _kolmail(folder: Path, km: dict, name: str) -> Sprites:
         if "overlay" in s:
             overlay, over_frames = _layer(folder, s["overlay"])
             over_pick = _picks(s["overlay"], steps, over_frames)
-        states[key] = State(layer, durations, _picks(s, steps, limit), overlay, over_pick)
-    parts = km.get("parts") or {}
+        room = _room(s, density, part_scale) if "room" in s else NO_ROOM
+        if room != NO_ROOM and ("bands" not in s or overlay):
+            raise ValueError(f"{key}: room only for frames of its own without props")
+        states[key] = State(layer, durations, _picks(s, steps, limit), overlay, over_pick, room)
+    used: dict[Path, int] = {}  # a picture of a move with room is cut by its own bigger cell: it is that move's only
+    for st in states.values():
+        for path in {*st.layer.bands, *(st.overlay.bands if st.overlay else ())}:
+            used[path] = used.get(path, 0) + 1
+    if any(used[path] > 1 for st in states.values() if st.room != NO_ROOM for path in st.layer.bands):
+        raise ValueError("a state with room shares its pictures with another state")
     names = tuple(str(n) for n in parts.get("names") or ())
-    return Sprites(cell, states, name, names, _count(parts.get("scale", 1), 1, 8, "part scale"), density)
+    return Sprites(cell, states, name, names, part_scale, density)
+
+
+def _room(spec: dict, density: int, part_scale: int) -> tuple[int, int, int, int]:
+    """A state's room: four whole numbers of pixels, each a whole number of points and of part map pixels."""
+    room = spec["room"]
+    if not isinstance(room, list) or len(room) != 4:
+        raise ValueError("room is [left, top, right, bottom]")
+    out = tuple(_count(v, 0, MAX_ROOM, "room") for v in room)
+    if any(v % density or v % part_scale for v in out):
+        raise ValueError("room is not a whole number of points and of part map pixels")
+    return out
 
 
 def _codex(folder: Path, meta: dict, name: str) -> Sprites:

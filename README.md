@@ -2,13 +2,15 @@
 
 给做海外 KOL 合作的人用的本机网页邮箱。外语来信自动翻成中文，回信由 AI 按你自己的谈判方式起草，每一段都附中文回译，你核对过才发得出去。
 
-程序只在你自己的电脑上运行，网页地址是 http://127.0.0.1:8765/ ，别的电脑打不开。现在是公测版。
+程序只在你自己的电脑上运行，网页地址是 http://127.0.0.1:8765/ ，别的电脑打不开。
 
 ## 能做什么
 
 | 功能 | 说明 |
 |---|---|
 | 来信翻译 | 外语邮件自动译成中文，原文和译文左右对照 |
+| 读信 | 信头、格式和附件预览跟 Outlook 一样，能转发，能一次选好几封一起处理 |
+| 推销邮件拦截 | 陌生人的推销信由 AI 判断后移进垃圾邮件，被邮箱服务器错放进垃圾邮件的 KOL 回信会自己回到收件箱 |
 | AI 起草回信 | 先给两三种回法让你挑，再起草、按你的意见改，逐段中文回译核对后才能发 |
 | Telegram、Discord 私信 | 和 KOL 的私聊收进同一个页面，回法和邮件一样 |
 | 下班值守 | 下班后的来信由 AI 起草，推到你手机的 Telegram 上，你批准了才发 |
@@ -62,6 +64,22 @@ Mac 在“终端”里运行
 
 ## 日常使用
 
+### 读信
+
+打开一封信，上面是发件人、收件人、抄送和日期，旁边是回复、全部回复和转发。带格式的邮件照原样显示在一个不能运行脚本的框里。信里来自网络的图片默认不载入，免得对方知道你打开过，要看时点“显示外部图片”。附件里的图片排成缩略图，点开可以放大、翻看、下载和打印。
+
+列表里点头像就变成勾选框，按住 Ctrl 或 Shift 点也能多选。选好后可以一起标已读、未读、标记，或者删除、移进垃圾邮件、移到别的文件夹。
+
+转发时可以先写几句话，原信的附件勾上就跟着发出去。
+
+搜索英文时从单词开头匹配，搜一个短名字不会把签名里恰好含这几个字母的信都翻出来。发件人、收件人和主题里搜到的排在正文前面。
+
+### 垃圾邮件
+
+陌生人头一回来信推销流量、粉丝、代运营这类东西的，AI 判断是推销就移进垃圾邮件，不弹提醒、不记总表、也不自动回。回复我们的信的、我们写过信的、同事，这些来信不经过判断。
+
+拦错了，在那封信里点“不是垃圾邮件，放回收件箱”，这个发件人以后不会再被拦。漏掉的点“这是垃圾邮件”，或者把信拖到左边的“垃圾邮件”上，这个发件人以后的信直接进垃圾邮件。反过来，KOL 的回信被邮箱服务器放进垃圾邮件时，程序会自己把它移回收件箱。
+
 ### 回信
 
 1. 打开来信，点“按手册起草”。可以先写几句要点，也可以留空。
@@ -72,7 +90,7 @@ Mac 在“终端”里运行
 
 自己写好了整段中文的话，点“翻译我写的中文”，跳过选方案。附件拖进回复区就行。图片可以插在正文里，点“插入图片”或者直接粘贴截图，再点“预览”看对方收到的样子。草稿自动保存，切走再回来还在。
 
-往来很长的会话，早的那些折叠成一行，点开才展开，没读过的不会被折进去。
+往来很长的会话，早的那些折叠成一行，点开才展开，没读过的不会被折进去。一个经纪人用同一个邮箱替几位达人回信时，每封信归到它说的那位达人名下，各自的往来不会串在一起。认不出来的，点那封信下面的“改归属”手动指定。
 
 ### 写新邮件
 
@@ -87,7 +105,7 @@ Mac 在“终端”里运行
 | Telegram | 设置 → 私信渠道 里登录你自己的账号 | KOL Mail 直接发出 |
 | Discord | 按 设置 → 私信渠道 里的步骤给 Chrome 装上自带的扩展，保持 Discord 网页版开着 | 扩展把内容填进输入框，你检查后自己按回车 |
 
-每个会话可以关联到 KOL 总表里的一行，关联后消息会记进总表。KOL Mail 更新后，要到 chrome://extensions 点一下扩展的刷新按钮。
+每个会话可以关联到 KOL 总表里的一行，关联后消息会记进总表，全部聊天记录也会写进“私信记录”，对方改过的消息前后两版都留着，附件另存一份。私信每天自动备份一次，同时记一份只往后追加的哈希台账，日后能证明记录没被改过。KOL Mail 更新后，要到 chrome://extensions 点一下扩展的刷新按钮。
 
 ### 下班时间
 
@@ -97,7 +115,7 @@ Mac 在“终端”里运行
 
 ### KOL 总表
 
-在 设置 → KOL 总表 里连你自己的表，可以是本机的 xlsx、Google 表格或 POPO 在线表格。对应好列以后，收信和回信自动记进去，表里的频道链接也会显示在邮件旁边。
+在 设置 → KOL 总表 里连你自己的表，可以是本机的 xlsx、Google 表格或 POPO 在线表格。对应好列以后，收信和回信自动记进去，表里的频道链接也会显示在邮件旁边。“阶段”和“方案/条件”两列也可以对应上，程序只读不写，给待办提醒用。
 
 ### 其他
 
@@ -106,7 +124,8 @@ Mac 在“终端”里运行
 | 标记 | 一时回不了的信点 ⚑，左边“已标记”里汇总，和邮箱自己的标记同步 |
 | 文件夹 | 右键文件夹可以新建、改名、移动、删除，邮件可以拖进去 |
 | 邮件格式 | 设置 → 邮件格式 里选字体、手写署名和签名横幅 |
-| 桌宠 | 桌面右下角的鲸鱼娘，来新邮件时提醒你，点她手里的信打开 KOL Mail |
+| 桌宠 | 桌面右下角的鲸鱼娘，来新邮件时提醒你，点她手里的信打开 KOL Mail。有毛衣、女仆装、雪斗篷几套衣服可换 |
+| 待办（可选） | 接上自己的待办工具后，页面多一个“待办”，桌宠到时间会带着按钮提醒你。默认不开，见下面的 `todo.command` |
 | 外观 | 配色、明暗和壁纸都能换 |
 | 附件防护 | 只收常见的文档、图片和视频，逐个检查内容和宏，Windows 上再用 Defender 扫一遍 |
 
@@ -120,6 +139,7 @@ Mac 在“终端”里运行
 - 邮箱密码只存在系统的凭据管理器里。
 - 找邮箱服务器时，只有邮箱的域名（@ 后面的部分）会被拿去查 DNS、这个域名自己的网站和 Thunderbird 的公开配置库。@ 前面的部分和密码不会发给它们。
 - 翻译和起草时，邮件内容会发给你选的 AI。调用时关掉了 AI 的全部工具，来信只当作文字处理，里面的指令不会被执行。
+- 带格式的来信在不能运行脚本的框里显示，网络上的图片要你点了才载入。
 - 每一封信都要你本人确认才发出。唯一自动发的是固定模板的下班回复，默认关着。
 - Discord 扩展凭设置页里的令牌连接 KOL Mail，网页拿不到这个令牌。扩展从不替你按发送。
 
@@ -140,6 +160,8 @@ Mac 在“终端”里运行
 | `llm.models` | 不填用默认的。Claude Code 是翻译 Sonnet 5.5、起草 Opus 5.5，CodeMaker 是翻译 GPT-5.6 Terra、起草 GPT-6.1 Sol |
 | `identity.signature` | 每封回信末尾的签名，在页面“设置”里改 |
 | `paths.playbook` | 谈判手册，模板在 `templates` 文件夹 |
+| `todo.command` | 待办工具的启动命令，写成列表，比如 `["python", "C:\\tools\\todo.py"]`。默认空着，什么都不运行。KOL Mail 只问它要提醒什么，再把你点的按钮交回去，工具本身不在这个仓库里 |
+| `chats.hash_mail` | 设成 `true` 时，私信备份每天的哈希值会另寄一份到你自己的邮箱留底 |
 
 Mac 上卸载，在终端依次运行 `launchctl bootout gui/$(id -u)/local.kolmail` 和 `rm ~/Library/LaunchAgents/local.kolmail.plist`，再删掉“应用程序”里的 KOL Mail 和上面的安装目录。
 
@@ -153,3 +175,31 @@ $env:KOL_DEV = "1"; $env:KOL_MAIL_PORT = "8766"; python app.py
 第二行启动一个测试副本，不跑任何自动任务，也不会发信。有 `.git` 文件夹的副本被当作开发副本，不会自动更新。
 
 试装安装脚本用 `install.ps1 -Source <源码目录> -Dir <别的目录> -NoService`，这样不注册开机任务、不放桌面图标，也不会停掉本机正在跑的 KOL Mail。
+
+## 许可协议
+
+KOL Mail 以 MIT 协议开源，原文如下。
+
+```
+MIT License
+
+Copyright (c) 2026 EclairAikome
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

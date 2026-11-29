@@ -8,7 +8,9 @@ window thread.
 Playing 60 frames a second cheaply: a picture of frames is decoded once into one premultiplied bitmap (Strip), at
 the size she is shown, and UpdateLayeredWindow shows a frame straight out of it, no copy, no scaling. A state made of
 a shared clip and props on top first gets the props blended over the frame (BitBlt + AlphaBlend, a fraction of a
-millisecond). The pet window is DPI-unaware, so on a
+millisecond). Decoding (some 30 ms a picture, two frames' time) happens on a thread of its own, ahead of when a
+picture is needed, and the pictures every move starts with stay decoded (frames.py); winboost.py keeps her threads
+first in line and those pictures in memory. The pet window is DPI-unaware, so on a
 150 % screen the compositor (on the graphics card) does the enlarging; only the bubble is DPI-aware, for sharp text.
 Which frame shows follows the clock, so a late beat never makes her speed up or slow down."""
 
@@ -23,9 +25,11 @@ import threading
 import time
 
 from . import brain as brain_mod
+from . import frames as frames_mod
+from . import winboost
 from . import place as place_mod
 from .client import Client, own_page
-from .sprites import Sprites
+from .sprites import NO_ROOM, Sprites
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -212,6 +216,8 @@ GdipSetTextRenderingHint = _sig(gdiplus, "GdipSetTextRenderingHint", ctypes.c_in
 GdipDrawImageRectRectI = _sig(gdiplus, "GdipDrawImageRectRectI", ctypes.c_int, VP, VP, ctypes.c_int, ctypes.c_int,
                               ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                               ctypes.c_int, VP, VP, VP)
+GdipDrawImageRectRect = _sig(gdiplus, "GdipDrawImageRectRect", ctypes.c_int, VP, VP, *[ctypes.c_float] * 8,
+                             ctypes.c_int, VP, VP, VP)
 GdipFlush = _sig(gdiplus, "GdipFlush", ctypes.c_int, VP, ctypes.c_int)
 GdipSetCompositingMode = _sig(gdiplus, "GdipSetCompositingMode", ctypes.c_int, VP, ctypes.c_int)
 GdipCloneBitmapAreaI = _sig(gdiplus, "GdipCloneBitmapAreaI", ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -230,6 +236,8 @@ GdipCreatePen1 = _sig(gdiplus, "GdipCreatePen1", ctypes.c_int, ctypes.c_uint32, 
 GdipDeletePen = _sig(gdiplus, "GdipDeletePen", ctypes.c_int, VP)
 GdipCreateStringFormat = _sig(gdiplus, "GdipCreateStringFormat", ctypes.c_int, ctypes.c_int, ctypes.c_ushort, PVP)
 GdipSetStringFormatTrimming = _sig(gdiplus, "GdipSetStringFormatTrimming", ctypes.c_int, VP, ctypes.c_int)
+GdipSetStringFormatAlign = _sig(gdiplus, "GdipSetStringFormatAlign", ctypes.c_int, VP, ctypes.c_int)
+GdipSetStringFormatLineAlign = _sig(gdiplus, "GdipSetStringFormatLineAlign", ctypes.c_int, VP, ctypes.c_int)
 GdipDeleteStringFormat = _sig(gdiplus, "GdipDeleteStringFormat", ctypes.c_int, VP)
 GdipDrawString = _sig(gdiplus, "GdipDrawString", ctypes.c_int, VP, W.LPCWSTR, ctypes.c_int, VP,
                       ctypes.POINTER(RectF), VP, VP)
@@ -302,8 +310,11 @@ class Canvas:
 
 
 BLEND = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)  # premultiplied pixels over what is behind
-STRIP_BUDGET = 64 << 20  # bytes of decoded pictures kept at the normal size (more at 大)
-RETRY_AFTER = 30.0       # seconds before a picture that could not be read is tried again
+RETRY_AFTER = frames_mod.RETRY_AFTER  # seconds before a picture that could not be read is tried again
+
+
+class NotReady(OSError):
+    """A picture the decoder has not made yet: the window keeps its last frame for now."""
 
 
 def argb(a: int, r: int, g: int, b: int) -> int:
@@ -323,12 +334,18 @@ class Fonts:
         self.fmt = VP()
         GdipCreateStringFormat(0, 0, ctypes.byref(self.fmt))
         GdipSetStringFormatTrimming(self.fmt, 3)  # ellipsis at the end of what fits
+        self.center = VP()  # a button's label: in the middle of it, both ways
+        GdipCreateStringFormat(0, 0, ctypes.byref(self.center))
+        GdipSetStringFormatAlign(self.center, 1)
+        GdipSetStringFormatLineAlign(self.center, 1)
+        GdipSetStringFormatTrimming(self.center, 3)
 
     def close(self):
         for f in (self.title, self.body, self.small):
             GdipDeleteFont(f)
         GdipDeleteFontFamily(self.family)
         GdipDeleteStringFormat(self.fmt)
+        GdipDeleteStringFormat(self.center)
 
 
 @contextlib.contextmanager
@@ -362,12 +379,40 @@ def release(stream):
     IStreamRelease(vtable[2])(stream)
 
 
+SPAN_MARGIN = 4  # columns of the cell read beyond the props' own when they are scaled alone: bicubic reads two
+
+
+def shown_columns(x0: int, x1: int, cell_w: int, shown_w: int) -> tuple[int, int]:
+    """The columns of a frame at the window's size that props between x0 and x1 of the cell can touch (a pixel more
+    on each side: scaling spreads an edge)."""
+    return max(0, x0 * shown_w // cell_w - 1), min(shown_w, -(-x1 * shown_w // cell_w) + 1)
+
+
+def grown(size: tuple[int, int], room: tuple[int, int, int, int]) -> tuple[int, int]:
+    """A window of `size` with `room` (left, top, right, bottom) round it."""
+    return size[0] + room[0] + room[2], size[1] + room[1] + room[3]
+
+
+def without_room(r: W.RECT, room: tuple[int, int, int, int], size: tuple[int, int]) -> W.RECT:
+    """Her own rectangle inside the window's `r` while it has `room` round her (in the window's pixels at `size`),
+    in whatever pixels `r` is in: each side in by its share of the whole, so it holds in a per-monitor context too."""
+    if room == NO_ROOM:
+        return r
+    whole_w, whole_h = grown(size, room)
+    w, h = r.right - r.left, r.bottom - r.top
+    return W.RECT(r.left + round(w * room[0] / whole_w), r.top + round(h * room[1] / whole_h),
+                  r.right - round(w * room[2] / whole_w), r.bottom - round(h * room[3] / whole_h))
+
+
 class Strip:
     """A picture of frames decoded once into a premultiplied DIB, at the size the window shows them (at 小 and 大 each
-    frame is scaled once, here): showing a frame is handing UpdateLayeredWindow a rectangle of it, never a copy."""
+    frame is scaled once, here): showing a frame is handing UpdateLayeredWindow a rectangle of it, never a copy.
+    Props (cols: the columns x0, x1 of the cell they can be in) keep only those columns of each frame; self.x0 is
+    where they start in the frame. Made on the decoding thread (frames.Loader), shown and closed on the window's."""
 
-    def __init__(self, path, cell: tuple[int, int], size: tuple[int, int]):
+    def __init__(self, path, cell: tuple[int, int], size: tuple[int, int], cols: tuple[int, int] | None = None):
         self.dc = self.hbm = self.old = None
+        self.x0, self.locker = 0, None
         bitmap, stream = load_bitmap(path)
         try:
             w, h = W.UINT(), W.UINT()
@@ -376,16 +421,38 @@ class Strip:
             if size == cell:
                 self._make(w.value, h.value)
                 self._copy(bitmap)
+                if cols:
+                    self._crop(*shown_columns(cols[0], cols[1], cell[0], size[0]))
+            elif cols:  # props: only their columns converted and scaled, a fraction of the work
+                rows = max(1, h.value // cell[1])
+                span = shown_columns(cols[0], cols[1], cell[0], size[0])
+                self._make(max(1, span[1] - span[0]), rows * size[1])
+                self._scale(bitmap, cell, size, 1, rows, span)
+                self.x0 = span[0]
             else:
-                cols, rows = max(1, w.value // cell[0]), max(1, h.value // cell[1])
-                self._make(cols * size[0], rows * size[1])
-                self._scale(bitmap, cell, size, cols, rows)
+                cols_, rows = max(1, w.value // cell[0]), max(1, h.value // cell[1])
+                self._make(cols_ * size[0], rows * size[1])
+                self._scale(bitmap, cell, size, cols_, rows)
+            GdiFlush()  # GDI batches per thread: all of it done before another thread shows it
         except Exception:
             self.close()
             raise
         finally:
             GdipDisposeImage(bitmap)
             release(stream)
+
+    def _crop(self, x0: int, x1: int):
+        """Only columns x0 to x1 kept (the props: a letter is a few dozen pixels wide, the cell a few hundred)."""
+        dc, hbm, old, h = self.dc, self.hbm, self.old, self.h
+        self.dc = self.hbm = self.old = None
+        try:
+            self._make(max(1, x1 - x0), h)
+            BitBlt(self.dc, 0, 0, self.w, h, dc, x0, 0, SRCCOPY)  # 32-bit DIB to 32-bit DIB: the alpha comes along
+            self.x0 = x0
+        finally:
+            SelectObject(dc, old)
+            DeleteObject(hbm)
+            DeleteDC(dc)
 
     def _make(self, w: int, h: int):
         self.w, self.h, self.nbytes = w, h, w * h * 4
@@ -411,13 +478,20 @@ class Strip:
         finally:
             GdipBitmapUnlockBits(bitmap, ctypes.byref(data))
 
-    def _scale(self, bitmap, cell, size, cols: int, rows: int):
+    def _scale(self, bitmap, cell, size, cols: int, rows: int, span: tuple[int, int] | None = None):
         """Each frame on its own, so no colour of the neighbouring frame bleeds in at the edges. The picture is
         turned into premultiplied pixels once first: cutting each frame out of the paletted PNG took twice as long
-        (the whale girl's pictures hold two pixels a point, so on Windows every frame is scaled)."""
+        (the whale girl's pictures hold two pixels a point, so on Windows every frame is scaled).
+        span: only the columns x0 to x1 of each frame at the window's size (the props, cols is 1). Each pixel there
+        comes out as it would from the whole frame: the same columns of the cell, mapped the same way, with
+        SPAN_MARGIN columns more around them for the filter to read."""
         (cw, ch), (sw, sh) = cell, size
         dst, g, attrs, whole = VP(), VP(), VP(), VP()
-        check(GdipCloneBitmapAreaI(0, 0, cols * cw, rows * ch, PixelFormat32bppPARGB, bitmap, ctypes.byref(whole)),
+        cx0, cx1 = 0, cols * cw  # the cell's columns converted and drawn from
+        if span:
+            cx0 = max(0, span[0] * cw // sw - SPAN_MARGIN)
+            cx1 = min(cw, -(-span[1] * cw // sw) + SPAN_MARGIN)
+        check(GdipCloneBitmapAreaI(cx0, 0, cx1 - cx0, rows * ch, PixelFormat32bppPARGB, bitmap, ctypes.byref(whole)),
               "convert the picture")
         bitmap = whole
         try:
@@ -432,11 +506,18 @@ class Strip:
             for gy in range(rows):
                 for gx in range(cols):
                     one = VP()
-                    check(GdipCloneBitmapAreaI(gx * cw, gy * ch, cw, ch, PixelFormat32bppPARGB, bitmap,
+                    width = cx1 - cx0 if span else cw
+                    check(GdipCloneBitmapAreaI(gx * cw, gy * ch, width, ch, PixelFormat32bppPARGB, bitmap,
                                                ctypes.byref(one)), "clone a frame")
                     try:
-                        check(GdipDrawImageRectRectI(g, one, gx * sw, gy * sh, sw, sh, 0, 0, cw, ch, UnitPixel, attrs,
-                                                     None, None), "scale a frame")
+                        if span:  # the frame's columns span[0]..span[1], read from where they lie in the clone
+                            k = cw / sw
+                            check(GdipDrawImageRectRect(g, one, 0.0, float(gy * sh), float(self.w), float(sh),
+                                                        span[0] * k - cx0, 0.0, self.w * k, float(ch), UnitPixel,
+                                                        attrs, None, None), "scale a frame's columns")
+                        else:
+                            check(GdipDrawImageRectRectI(g, one, gx * sw, gy * sh, sw, sh, 0, 0, cw, ch, UnitPixel,
+                                                         attrs, None, None), "scale a frame")
                     finally:
                         GdipDisposeImage(one)
             GdipFlush(g, 1)
@@ -451,6 +532,9 @@ class Strip:
 
     def close(self):
         """Also after a failed __init__: whatever was made by then."""
+        if self.locker and self.hbm:
+            self.locker.let_go(self.bits.value, self.nbytes)
+            self.locker = None
         if self.old:
             SelectObject(self.dc, self.old)
         if self.hbm:
@@ -524,24 +608,31 @@ class PetWindow:
         self.sprites = sprites
         self.data = data  # the app's data folder, for pet-place.json
         self.outfits = list(outfits)  # (folder, name) of each outfit in her menu
-        self.client = Client(port, wake=lambda: PostMessageW(self.hwnd, WM_APP, 0, 0))
+        self.client = Client(port, wake=lambda: PostMessageW(self.hwnd, WM_APP, 0, 0),
+                             on_start=lambda: winboost.thread_priority(winboost.THREAD_PRIORITY_ABOVE_NORMAL, "polling"))
         self.brain = brain_mod.Brain(lambda s: sprites.get(s).loop_ms, boot, outfit=settings_hint.get("pet") or "",
                                      shows="show" in sprites.states)
         self.settings = dict(settings_hint)
         self.hwnd = None
         self.bubble_hwnd = None
-        self.strips = Cache(lambda path: Strip(path, sprites.cell, self.size), budget=STRIP_BUDGET)
+        self.resident = frames_mod.resident(sprites)  # pictures kept decoded for good (frames.py)
+        self.strips: frames_mod.Loader | None = None  # made at her first size (resize)
+        self.locker = winboost.Locker()
+        self.stats = frames_mod.FrameStats()
+        self.told_memory = False
         self.part_maps = Cache(PartMap, budget=16 << 20)
         self.mix: Canvas | None = None  # a clip's frame with the props on top
         self.bubble_canvas: Canvas | None = None
         self.bubble_key = None
+        self.bubble_buttons: list[tuple[float, float, float, float]] = []  # each button of the bubble, in its pixels
         self.shown_state, self.frame, self.started = "", -1, 0.0
         self.shown_key = None  # the state and the one-off move it belongs to
         self.pos = (0, 0)  # 96-DPI coordinates, as the window itself sees them
         self.place: dict | None = None  # where she was put, in physical pixels (place.py); None: only pet.json's x, y
         self.legacy_target: tuple[int, int] | None = None  # pet.json's x, y while there is no place yet
         self.screens_seen = ()  # place.signature of the screens she was last placed on
-        self.size = (1, 1)
+        self.size = (1, 1)  # her window without room: pos and size are always hers, whatever is shown round her
+        self.room = NO_ROOM  # the room round her in the window right now (window pixels): only during her move
         self.scale = 1.0
         self.press: tuple[int, int, int, int] | None = None  # cursor and window position at mouse down
         self.press_part = ""  # what the press touched, as she looked right then (60 frames a second: a tail moves)
@@ -574,17 +665,50 @@ class PetWindow:
             raise ctypes.WinError(ctypes.get_last_error())
         self.hand = LoadCursorW(None, VP(IDC_HAND))
         self.arrow = arrow
+        winboost.process_priority()
+        winboost.thread_priority(winboost.THREAD_PRIORITY_HIGHEST, "window")
+        winboost.no_throttling()
         with dpi_context(DPI_UNAWARE):
-            self.resize(self.settings.get("scale") or 1.0, keep_feet=False)
+            self.resize(self.settings.get("scale") or 1.0, keep_feet=False)  # her first frame, decoded right here
             self.place_initially()
+            self.started = time.perf_counter()  # her clock starts as she comes up, not before her first decode
             self.render(force=True)
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        self.strips.start()  # the rest on the decoding thread, what she shows first first
         SetTimer(self.hwnd, TIMER_CHECK, 2000, None)
         self.client.start()
         threading.Thread(target=self._beat, daemon=True, name="pet-beat").start()
 
+    def make_strips(self, size: tuple[int, int]):
+        """How a picture is made at this size (the decoding thread calls it). A state's frames with room round the
+        cell (her move) are bigger, by as much as its room is at this size."""
+        sprites = self.sprites
+        roomy = {path: (sprites.cell_of(st), grown(size, sprites.room_shown(st, size)))
+                 for st in sprites.states.values() if st.room != NO_ROOM for path in st.layer.bands}
+        cell = sprites.cell
+
+        def make(key):
+            c, s = roomy.get(key[0], (cell, size))
+            return Strip(key[0], c, s, key[1])
+        return make
+
+    def keep_in_memory(self, strip: Strip):
+        """A resident picture: locked into memory (winboost), so a short memory never pages it out."""
+        if strip.hbm and strip.locker is None and self.locker.keep(strip.bits.value, strip.nbytes):
+            strip.locker = self.locker
+
+    def tell_memory(self):
+        """Once, when every resident picture is in: how much they take, in data/pet.log."""
+        if self.told_memory or not self.strips or not self.strips.ready(self.resident):
+            return
+        self.told_memory = True
+        kept, others = self.strips.nbytes()
+        print(f"pet pictures: {len(self.resident)} kept decoded ({kept >> 20} MB, {self.locker.locked >> 20} MB "
+              f"locked in memory), {others >> 20} MB of others now", flush=True)
+
     def _beat(self):
         """60 (or the state's rate) wake-ups a second, as WM_TICK; a few a second while she is hidden."""
+        winboost.thread_priority(winboost.THREAD_PRIORITY_TIME_CRITICAL, "beat")  # it only posts a message
         due = time.perf_counter()
         while not self.client.stopped.is_set():
             due += 1.0 / max(1.0, self.tick_hz)
@@ -621,12 +745,18 @@ class PetWindow:
         size = w, h = max(16, round(cw * k)), max(16, round(ch * k))
         old = self.window_rect() if keep_feet and self.size != (1, 1) else None
         if size != self.size:  # the pictures are kept at the size she is shown
-            self.strips.close()
-            self.strips.budget = round(STRIP_BUDGET * max(1.0, k * k))
+            if self.strips is None:
+                self.strips = frames_mod.Loader(
+                    self.make_strips(size), self.resident,
+                    frames_mod.room(self.sprites, self.resident, brain_mod.ONE_OFF),
+                    on_urgency=winboost.decoder_priority, on_resident=self.keep_in_memory, start=False)
+            else:
+                self.strips.reset(self.make_strips(size))
             if self.mix:
                 self.mix.close()
                 self.mix = None
         self.size, self.scale = size, scale
+        self.make_now()
         if old:  # the feet stay where they were
             cx, bottom = (old.left + old.right) // 2, old.bottom
             self.move(cx - w // 2, bottom - h)
@@ -634,9 +764,11 @@ class PetWindow:
         self.place_bubble()  # now that the window has its new size
 
     def window_rect(self) -> W.RECT:
+        """Her rectangle, in the pixels of the thread's DPI context: the window's, less the room it has round her
+        during her move."""
         r = W.RECT()
         GetWindowRect(self.hwnd, ctypes.byref(r))
-        return r
+        return without_room(r, self.room, self.size)
 
     def work_area(self, x: int, y: int) -> W.RECT:
         mon = MonitorFromPoint(W.POINT(x, y), MONITOR_DEFAULTTONEAREST)
@@ -733,13 +865,18 @@ class PetWindow:
 
     def move(self, x: int, y: int):
         self.pos = (x, y)
-        SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
+        SetWindowPos(self.hwnd, HWND_TOPMOST, x - self.room[0], y - self.room[1], 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
         self.place_bubble()
 
     def move_physical(self, x: int, y: int):
         """Move in physical pixels (asked in the per-monitor context), then read back what that is in her own 96-DPI
-        coordinates, which every later frame is drawn at."""
+        coordinates, which every later frame is drawn at. During her move the window's corner is her room further
+        out, in physical pixels as the window is now (another screen's scaling: the next frame puts it right)."""
         with dpi_context(DPI_PER_MONITOR_V2):
+            if self.room != NO_ROOM:
+                r, mine = W.RECT(), self.window_rect()
+                GetWindowRect(self.hwnd, ctypes.byref(r))
+                x, y = x - (mine.left - r.left), y - (mine.top - r.top)
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
         with dpi_context(DPI_UNAWARE):
             r = self.window_rect()
@@ -749,6 +886,7 @@ class PetWindow:
     # ---------------------------------------------------------------- drawing
 
     def current(self):
+        """(state name, state, step, whether it loops) of what she shows now."""
         wanted = self.brain.state()
         name = self.sprites.resolve(wanted)
         key = (name, self.brain.oneshot)  # a new one-off, even the same reaction again, starts from its first frame
@@ -756,49 +894,81 @@ class PetWindow:
             self.shown_key, self.shown_state, self.started, self.frame = key, name, time.perf_counter(), -1
         st = self.sprites.states[name]
         once = bool(self.brain.oneshot) and self.brain.oneshot[0] == wanted  # a reaction ends on its last frame
-        return name, st, st.frame_at((time.perf_counter() - self.started) * 1000, loop=not once)
+        return name, st, st.frame_at((time.perf_counter() - self.started) * 1000, loop=not once), not once
+
+    def strip(self, key) -> Strip:
+        item = self.strips.get(key) if self.strips else None
+        if item is None:
+            raise NotReady(f"{key[0].name} is not decoded yet")
+        return item
 
     def picture(self, st, step: int) -> tuple[int, int, int]:
         """The frame to show, at the window's size: (DC, x, y) of it. For a clip's frame with props, the props are
-        blended over a copy of it first, only where they can be (the overlay's box)."""
-        (cw, ch), (sw, sh) = self.sprites.cell, self.size
-        path, x, y = st.layer.at(st.base_frame(step), (cw, ch))
-        base = self.strips.get(path)
+        blended over a copy of it first, only where they can be (the overlay's box). Never decodes: NotReady while
+        the decoder has not made a picture yet. A state with room has frames as much bigger (no props: sprites)."""
+        (cw, ch), (sw, sh) = self.sprites.cell_of(st), grown(self.size, self.sprites.room_shown(st, self.size))
+        base_key, over_key = frames_mod.keys_of(st, (cw, ch), step)
+        base = self.strip(base_key)
+        _, x, y = st.layer.at(st.base_frame(step), (cw, ch))
         bx, by = x // cw * sw, y // ch * sh
         if not st.overlay:
             return base.dc, bx, by
-        path, x, y = st.overlay.at(st.over_frame(step), (cw, ch))
-        over = self.strips.get(path)  # base stays loaded: the two newest always do
-        ox, oy = x // cw * sw, y // ch * sh
+        over = self.strip(over_key)
+        _, x, y = st.overlay.at(st.over_frame(step), (cw, ch))
+        oy = y // ch * sh  # its columns only: column over.x0 of the frame is column 0 of the strip
         if self.mix is None:
             self.mix = Canvas(sw, sh)
         m = self.mix
         BitBlt(m.dc, 0, 0, sw, sh, base.dc, bx, by, SRCCOPY)
         x0, y0, x1, y1 = st.overlay.box or (0, 0, cw, ch)
-        x0, y0 = max(0, x0 * sw // cw - 1), max(0, y0 * sh // ch - 1)
-        x1, y1 = min(sw, -(-x1 * sw // cw) + 1), min(sh, -(-y1 * sh // ch) + 1)
+        x0, x1 = shown_columns(x0, x1, cw, sw)
+        y0, y1 = max(0, y0 * sh // ch - 1), min(sh, -(-y1 * sh // ch) + 1)
+        x0, x1 = max(x0, over.x0), min(x1, over.x0 + over.w)
         if x1 > x0 and y1 > y0:
-            GdiAlphaBlend(m.dc, x0, y0, x1 - x0, y1 - y0, over.dc, ox + x0, oy + y0, x1 - x0, y1 - y0, BLEND)
+            GdiAlphaBlend(m.dc, x0, y0, x1 - x0, y1 - y0, over.dc, x0 - over.x0, oy + y0, x1 - x0, y1 - y0, BLEND)
         GdiFlush()
         return m.dc, 0, 0
 
+    def make_now(self):
+        """The frame she shows now and the picture after it, decoded on this thread should the decoder not have
+        them yet: her very first ones, and the first ones at a new size (a menu click; a moment's wait there is
+        better than a flash of the old size). The next picture too: decoding the first may take her past it."""
+        _, st, step, loop = self.current()
+        for key in frames_mod.first_pictures(self.sprites, st, step, loop):
+            try:
+                self.strips.now(key)
+            except Exception as e:  # noqa: BLE001  out of memory, a broken file: she shows nothing new, and goes on
+                print("pet picture:", key[0].name, repr(e), flush=True)
+
     def render(self, force: bool = False):
-        _, st, step = self.current()
+        _, st, step, loop = self.current()
         # the beat follows the state, at twice its frame rate: a beat on time with the frames would drop one
         # whenever a wake-up came a little late (a beat with nothing new costs next to nothing). A trickle
         # while hidden.
         self.tick_hz = 4.0 if self.hidden_for_fullscreen else min(120.0, 2000.0 / min(st.durations))
         if step == self.frame and not force:
             return
+        if self.strips:  # what this step and the next ones show: the decoder works on what is missing
+            self.strips.want(frames_mod.upcoming(self.sprites, st, step, loop))
         try:
             dc, x, y = self.picture(st, step)
-        except OSError:  # a picture that cannot be read right now: the last frame stays (Cache tries again later)
+        except OSError:  # not decoded yet, or cannot be read right now: the last frame stays
+            if self.frame == -1:  # a move starts from its first frame once that is there, not halfway through
+                self.started = time.perf_counter()
+            self.stats.not_ready()
             return
+        if self.hidden_for_fullscreen:
+            self.stats.pause()
+        else:
+            self.stats.frame(self.shown_key, step, st.frames, loop, st.durations[0])
         self.frame = step
+        room = self.sprites.room_shown(st, self.size)  # her move: the window grows round her, her feet stay
         screen = GetDC(None)
         try:
-            UpdateLayeredWindow(self.hwnd, screen, ctypes.byref(W.POINT(*self.pos)), ctypes.byref(W.SIZE(*self.size)),
-                                dc, ctypes.byref(W.POINT(x, y)), 0, ctypes.byref(BLEND), ULW_ALPHA)
+            corner, whole = W.POINT(self.pos[0] - room[0], self.pos[1] - room[1]), W.SIZE(*grown(self.size, room))
+            if UpdateLayeredWindow(self.hwnd, screen, ctypes.byref(corner), ctypes.byref(whole), dc,
+                                   ctypes.byref(W.POINT(x, y)), 0, ctypes.byref(BLEND), ULW_ALPHA):
+                self.room = room
         finally:
             ReleaseDC(None, screen)
 
@@ -808,10 +978,11 @@ class PetWindow:
 
     def update_bubble(self):
         b = self.brain.bubble()
-        key = (b.title, b.line1, b.line2, b.more, b.say) if b else None
+        key = (b.title, b.line1, b.line2, b.more, b.say, b.todo, b.buttons) if b else None
         if key == self.bubble_key:
             return
         self.bubble_key = key
+        self.bubble_buttons = []
         if not b:
             ShowWindow(self.bubble_hwnd, SW_HIDE)
             return
@@ -835,7 +1006,8 @@ class PetWindow:
             heights = {"title": px * 1.45, "body": px * 2.9, "small": px * 2.6}
             width = round(px * 22)
         tail = px * 0.9
-        h = round(pad * 2 + sum(heights[k] for _, k, _ in lines) + tail)
+        button_h = px * 2.1 if b.buttons else 0.0  # a reminder's buttons, side by side under its lines
+        h = round(pad * 2 + sum(heights[k] for _, k, _ in lines) + (button_h + px * 0.4 if b.buttons else 0) + tail)
         if self.bubble_canvas:
             self.bubble_canvas.close()
         c = self.bubble_canvas = Canvas(width, h)
@@ -869,8 +1041,56 @@ class PetWindow:
                 GdipDrawString(c.g, text, -1, font, ctypes.byref(rect), fonts.fmt, ink)  # -1: up to the NUL
                 GdipDeleteBrush(ink)
                 y += heights[kind]
+            if b.buttons:
+                y += px * 0.4
+                gap = px * 0.5
+                each = (width - 2 * pad - gap * (len(b.buttons) - 1)) / len(b.buttons)
+                for i, (_, label) in enumerate(b.buttons):
+                    bx = pad + i * (each + gap)
+                    self.draw_button(c.g, fonts, label, bx, y, each, button_h, px, first=i == 0)
+                    self.bubble_buttons.append((bx, y, bx + each, y + button_h))
         finally:
             fonts.close()
+
+    @staticmethod
+    def draw_button(g, fonts, label: str, x: float, y: float, w: float, h: float, px: float, first: bool):
+        """One button of a reminder: a rounded box with its label in the middle, the first one filled."""
+        r = px * 0.55
+        path, brush, pen, ink = VP(), VP(), VP(), VP()
+        GdipCreatePath(0, ctypes.byref(path))
+        GdipAddPathArc(path, x, y, 2 * r, 2 * r, 180, 90)
+        GdipAddPathArc(path, x + w - 2 * r, y, 2 * r, 2 * r, 270, 90)
+        GdipAddPathArc(path, x + w - 2 * r, y + h - 2 * r, 2 * r, 2 * r, 0, 90)
+        GdipAddPathArc(path, x, y + h - 2 * r, 2 * r, 2 * r, 90, 90)
+        GdipClosePathFigure(path)
+        GdipCreateSolidFill(argb(255, 40, 48, 112) if first else argb(255, 255, 255, 255), ctypes.byref(brush))
+        GdipCreatePen1(argb(255, 40, 48, 112), max(1.0, px * 0.1), UnitPixel, ctypes.byref(pen))
+        GdipFillPath(g, brush, path)
+        GdipDrawPath(g, pen, path)
+        GdipCreateSolidFill(0xFFFFFFFF if first else 0xFF283070, ctypes.byref(ink))
+        rect = RectF(x, y, w, h)
+        GdipDrawString(g, label, -1, fonts.small, ctypes.byref(rect), fonts.center, ink)
+        for made in (brush, ink):
+            GdipDeleteBrush(made)
+        GdipDeletePen(pen)
+        GdipDeletePath(path)
+
+    def button_at(self, x: int, y: int) -> int | None:
+        """The reminder button under (x, y) of the bubble window, None for none."""
+        for i, (x0, y0, x1, y1) in enumerate(self.bubble_buttons):
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return i
+        return None
+
+    def press_button(self, index: int):
+        """Her answer goes to the app; "open" shows the item in the page instead."""
+        answer = self.brain.on_button(index)
+        if not answer:
+            return
+        if answer[0] == "open":
+            self.open(answer[1])
+        else:
+            self.client.act(answer[1], answer[2])
 
     def place_bubble(self):
         """Above her head, in the bubble's own (per-monitor) coordinates: the pet's rectangle is asked for in
@@ -1021,6 +1241,7 @@ class PetWindow:
                     return 0
                 self.fullscreen_check()
                 self.check_screens()
+                self.tell_memory()
             elif wparam == TIMER_QUIT:
                 DestroyWindow(self.hwnd)
             return 0
@@ -1083,7 +1304,9 @@ class PetWindow:
         if msg == WM_DESTROY:
             self.client.stopped.set()
             DestroyWindow(self.bubble_hwnd)
-            self.strips.close()
+            if self.strips:
+                self.strips.close()
+            self.stats.maybe_say(force=True)
             self.part_maps.close()
             if self.mix:
                 self.mix.close()
@@ -1097,10 +1320,15 @@ class PetWindow:
                 return MA_NOACTIVATE
             if msg == WM_SETCURSOR:
                 b = self.brain.bubble()
-                SetCursor(self.arrow if b and b.say else self.hand)
+                SetCursor(self.arrow if b and b.say and not b.tag else self.hand)
                 return 1
             if msg == WM_LBUTTONUP:
-                self.open(self.brain.on_bubble_click())
+                # where in the bubble: the low and high words of lparam, signed
+                hit = self.button_at(ctypes.c_short(lparam & 0xFFFF).value, ctypes.c_short((lparam >> 16) & 0xFFFF).value)
+                if hit is not None:
+                    self.press_button(hit)
+                else:
+                    self.open(self.brain.on_bubble_click())
                 self.update_bubble()
                 return 0
             if msg == WM_RBUTTONUP:  # right click: just close it

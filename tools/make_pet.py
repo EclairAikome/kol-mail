@@ -387,9 +387,13 @@ class Cell:
     feet_x = CW / 2  # the middle between her feet, where her shadow goes
     head_x: float | None = None  # the middle of the top of her head in her figure, if not its middle
 
-    def __init__(self):
-        self.img = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
-        self.parts = Image.new("L", (CW, CH), 0)
+    def __init__(self, room: tuple[int, int, int, int] = (0, 0, 0, 0)):
+        """room: pixels round the cell (left, top, right, bottom) for a move that reaches further out (pet.json's
+        "room"); the cell is where it always is inside the frame. Only shadow() and _paste() go by it."""
+        self.room = room
+        size = (CW + room[0] + room[2], CH + room[1] + room[3])
+        self.img = Image.new("RGBA", size, (0, 0, 0, 0))
+        self.parts = Image.new("L", size, 0)
 
     def shadow(self, lift: float = 0.0, squash: float = 1.0, x: float | None = None):
         x = self.feet_x if x is None else x
@@ -397,7 +401,7 @@ class Cell:
         rx, ry = 118 * k * squash, 17 * k
         layer = prop_layer((CW, CH), lambda d, s: d.ellipse(((x - rx) * s, (FEET_Y - ry) * s, (x + rx) * s,
                                                               (FEET_Y + ry) * s), fill=(28, 34, 80, int(70 * k))))
-        self.img.alpha_composite(layer.filter(ImageFilter.GaussianBlur(5)))
+        self.img.alpha_composite(layer.filter(ImageFilter.GaussianBlur(5)), self.room[:2])
 
     def put(self, fig: Figure, dx=0.0, dy=0.0, sx=1.0, sy=1.0):
         """The figure scaled about its feet (bottom centre) and moved by dx, dy."""
@@ -480,8 +484,9 @@ class Built:
     with a layer of props drawn on top (`overlay`: one Cell per frame; identical ones are stored once)."""
 
     def __init__(self, frames: int, fps: int = FPS, own: Draw | None = None, clip: str | None = None,
-                 pick: list[int] | None = None, overlay: Draw | None = None):
+                 pick: list[int] | None = None, overlay: Draw | None = None, room: tuple[int, ...] = (0, 0, 0, 0)):
         self.frames, self.fps, self.own, self.clip, self.pick, self.overlay = frames, fps, own, clip, pick, overlay
+        self.room = room  # its own frames' room round the cell (Cell), written to pet.json when there is any
 
 
 class Plan:
@@ -496,10 +501,11 @@ class Plan:
         self.clips[name] = lambda: make(seconds, fps, fn)
         self.clip_frames[name] = len(frames_for(seconds, fps))
 
-    def own(self, name, seconds, fps=FPS):
-        """A state with frames of its own; fn(c, t) draws the frame at t in [0, 1)."""
+    def own(self, name, seconds, fps=FPS, room=(0, 0, 0, 0)):
+        """A state with frames of its own; fn(c, t) draws the frame at t in [0, 1) into a Cell with `room`."""
         def wrap(fn):
-            self.states[name] = Built(len(frames_for(seconds, fps)), fps, own=lambda: make(seconds, fps, fn))
+            self.states[name] = Built(len(frames_for(seconds, fps)), fps, own=lambda: make(seconds, fps, fn, room),
+                                      room=room)
         return wrap
 
     def on_clip(self, name, clip, pick=None):
@@ -511,22 +517,25 @@ class Plan:
         return wrap
 
 
-def make(seconds, fps, fn) -> list[Cell]:
+def make(seconds, fps, fn, room=(0, 0, 0, 0)) -> list[Cell]:
     cells = []
     for t in frames_for(seconds, fps):
-        c = Cell()
+        c = Cell(room)
         fn(c, t)
         cells.append(c)
     return cells
 
 
-def everyday(plan: Plan, eyes: dict[str, Figure], stand: list[int] | None, rock: list[int], beats: int = 1):
+def everyday(plan: Plan, eyes: dict[str, Figure], stand: list[int] | None, rock: list[int], beats: int = 1,
+             rock_beats: int | None = None):
     """What every outfit does: the states over her "sway" clip (`stand` picks its frames for 60 a second, None: all
     of them; `rock` is a gentler choice of them for holding up the envelope), the hop, sleeping, failing, being
     dragged, and the reactions to a pat on the head and a poke in the face. eyes: her front figure ("front") and
     the same with painted eyes (closed, happy, squint). beats: how many times the props over the sway go round
-    while it does (a sway twice as long as the whale girl's turn: 2, so that they keep her pace)."""
+    while it does (a sway twice as long as the whale girl's turn: 2, so that they keep her pace); rock_beats the
+    same over `rock` (the envelope held up, a reply sent), when that is not as long as `stand` (default: beats)."""
     front = eyes["front"]
+    rock_beats = beats if rock_beats is None else rock_beats
 
     def hop_clip(c, t):
         lift, sx, sy = hop_curve(t)
@@ -550,19 +559,19 @@ def everyday(plan: Plan, eyes: dict[str, Figure], stand: list[int] | None, rock:
 
     @plan.on_clip("notify", "sway", pick=rock)
     def _(c, t):
-        bob = round(6 * math.sin(2 * math.pi * beats * t))
+        bob = round(6 * math.sin(2 * math.pi * rock_beats * t))
         c.prop(lambda d, s: envelope(d, CW / 2 + 6, BASE_Y - 30 + bob, 64, s), MAIL)
         c.prop(lambda d, s: alert_badge(d, CW / 2 + 48, BASE_Y - 58 + bob, 17, s), MAIL)
 
     def flight(t):  # from beside the right hand up past the head, off the top right
         return CW / 2 + 150 + 45 * t + 18 * math.sin(math.pi * t), BASE_Y + 330 - 440 * t
 
-    steps = 60 * beats  # one reply a second
+    steps = 60 * rock_beats  # one reply a second
 
     @plan.on_clip("sending", "sway", pick=[rock[round(i * len(rock) / steps) % len(rock)] for i in range(steps)])
     def _(c, t):
         c.letter()  # hers stays in her hand; the reply flies off
-        t = t * beats % 1.0
+        t = t * rock_beats % 1.0
         x, y = flight(t)
 
         def fly(d, s):
@@ -739,9 +748,9 @@ BAND = 5          # frames per picture: Tk takes ~10 ms to decode one frame, but
 def save_frames(out: Path, name: str, cells: list[Cell]) -> dict:
     """The frames in bands of BAND, top to bottom: <name>.<k>.png, and beside each its part map <name>.<k>.parts.png
     (PARTS_SCALE times smaller, the part number times 40 in the red channel). One palette for all bands of a run, so
-    the colours do not jump between them."""
+    the colours do not jump between them. The frames are as big as the cells are (a move with room: bigger)."""
     import imagequant
-    cw, ch = round(CW * SCALE), round(CH * SCALE)
+    cw, ch = round(cells[0].img.width * SCALE), round(cells[0].img.height * SCALE)
     strip = Image.new("RGBA", (cw, ch * len(cells)), (0, 0, 0, 0))
     for i, c in enumerate(cells):
         strip.alpha_composite(c.img if c.img.size == (cw, ch) else c.img.resize((cw, ch), Image.LANCZOS), (0, i * ch))
@@ -824,6 +833,8 @@ def write_pet(out: Path, plan: Plan, about: dict, preview_dir: str | None = None
     for name, b in states.items():
         if b.own:
             m = {**save_frames(new, name, b.own()), "fps": b.fps}
+            if any(b.room):
+                m["room"] = list(b.room)
         else:
             m = {"clip": b.clip, "frames": b.frames, "fps": b.fps}
             if b.pick:
@@ -852,8 +863,9 @@ def write_pet(out: Path, plan: Plan, about: dict, preview_dir: str | None = None
 
 def compose(out: Path, pet: dict, name: str) -> list[Image.Image]:
     """A state's frames as the pet shows them: its own, or the clip's with the overlay on top."""
-    cw, ch = pet["kolmail"]["cell"]
     m = pet["kolmail"]["states"][name]
+    left, top, right, bottom = m.get("room", (0, 0, 0, 0))
+    cw, ch = pet["kolmail"]["cell"][0] + left + right, pet["kolmail"]["cell"][1] + top + bottom
 
     def frames_of(spec: dict) -> list[Image.Image]:
         got = []

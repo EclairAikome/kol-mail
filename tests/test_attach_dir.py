@@ -119,7 +119,8 @@ def test_elsewhere_the_cache_folder_is_kept(tmp_path):
 
 
 @pytest.mark.parametrize("error", [OSError(errno.EXDEV, "cross-device link"),
-                                   OSError(0, "not the same device", None, 17)])  # how Windows says it
+                                   # how Windows says it; elsewhere an OSError has no winerror to say it with
+                                   pytest.param(OSError(0, "not the same device", None, 17), marks=windows)])
 def test_a_file_from_another_drive_is_copied_then_renamed(tmp_path, monkeypatch, error):
     src, dst = tmp_path / "part-1", tmp_path / "cache" / "file.png"
     src.write_bytes(b"data")

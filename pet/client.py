@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 
 POLL_EVERY = 2.0
+ACT_RETRIES = 3          # a to-do answer that did not get through is tried this many more times, one round apart
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -27,13 +28,19 @@ def own_page(url: str, port: int) -> bool:
 
 
 class Client(threading.Thread):
-    def __init__(self, port: int, wake=lambda: None):
+    def __init__(self, port: int, wake=lambda: None, on_start=lambda: None):
         super().__init__(daemon=True, name="pet-client")
         self.port = port
+        # run first on this thread: its priority. Above the ordinary programs', as it shares the interpreter with
+        # the window's thread: were it put aside by a busy computer right while it holds the interpreter (reading
+        # an answer), her frames would wait for it.
+        self.on_start = on_start
         self.base = f"http://127.0.0.1:{port}"
         self.wake = wake               # called after each answer, from this thread (the window posts itself a message)
-        self.answers: queue.Queue = queue.Queue()  # dicts from /api/pet, or None when the app did not answer
-        self.outbox: queue.Queue = queue.Queue()   # settings changes to send
+        # dicts from /api/pet, or None when the app did not answer, or {"act_failed": {...}} for a to-do answer that
+        # never got through (Brain.on_poll)
+        self.answers: queue.Queue = queue.Queue()
+        self.outbox: queue.Queue = queue.Queue()   # (path, body, tries) to post: settings changes, a to-do answer
         self.after = 0
         self.stopped = threading.Event()
 
@@ -50,13 +57,32 @@ class Client(threading.Thread):
             raise ValueError("not an answer from KOL Mail")
         return answer
 
+    def flush(self):
+        """Posts what is waiting. A to-do answer that fails stays for the next round, ACT_RETRIES times; then the pet
+        is told, so she knows it was not recorded. A lost setting is simply redone by the user."""
+        again = []
+        while not self.outbox.empty():
+            path, body, tries = self.outbox.get_nowait()
+            try:
+                self._request(path, body)
+            except Exception:  # noqa: BLE001  the loop must go on
+                if path != "/api/todo/act":
+                    continue
+                if tries < ACT_RETRIES:
+                    again.append((path, body, tries + 1))
+                else:
+                    self.answers.put({"act_failed": dict(body)})
+                    self.wake()
+        for waiting in again:
+            self.outbox.put(waiting)
+
     def run(self):
+        try:
+            self.on_start()
+        except Exception:  # noqa: BLE001  no priority of its own is no reason to stop polling
+            traceback.print_exc()
         while not self.stopped.is_set():
-            while not self.outbox.empty():
-                try:
-                    self._request("/api/pet/settings", self.outbox.get_nowait())
-                except Exception:  # noqa: BLE001  a lost setting is retried by the user; the loop must go on
-                    pass
+            self.flush()
             try:
                 answer = self._request(f"/api/pet?after={self.after}")
                 self.after = max(self.after, int(answer.get("seq") or 0))
@@ -70,4 +96,8 @@ class Client(threading.Thread):
             self.stopped.wait(POLL_EVERY)
 
     def save(self, **changes):
-        self.outbox.put(changes)
+        self.outbox.put(("/api/pet/settings", changes, 0))
+
+    def act(self, item: int, action: str):
+        """Her answer to a to-do reminder (a button under its bubble)."""
+        self.outbox.put(("/api/todo/act", {"id": item, "action": action}, 0))

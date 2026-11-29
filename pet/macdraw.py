@@ -24,9 +24,12 @@ app's are let on. keep_in_front() sets the level and the Spaces once Tk has mapp
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import mmap
 import os
-from ctypes import c_bool, c_char_p, c_double, c_float, c_long, c_size_t, c_uint32, c_ulong, c_void_p
+import threading
+from ctypes import c_bool, c_char_p, c_double, c_float, c_int, c_long, c_size_t, c_uint32, c_uint64, c_ulong, c_void_p
 from pathlib import Path
 
 
@@ -43,6 +46,13 @@ TOPMOST = 19           # kCGUtilityWindowLevel, the level Tk's -topmost sets: ov
 # and beside other apps in full screen, left where she is by Mission Control and out of Cmd-` window cycling
 EVERY_SPACE = 1 | 16 | 64 | 256
 ACCESSORY = 1          # NSApplicationActivationPolicyAccessory: no Dock icon or menu bar of its own
+ALPHA_ONLY = 7         # kCGImageAlphaOnly: a bitmap of nothing but the alpha channel, a byte a pixel
+# NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical: no App Nap (macOS slows down and
+# bunches up the timers of an app that is not in front, which every frame of hers is), timers as precise as there are;
+# the Mac may still go to sleep when left alone (awake.py decides about that)
+ACTIVITY = 0x00EFFFFF | 0xFF00000000
+QOS_USER_INTERACTIVE, QOS_USER_INITIATED, QOS_UTILITY = 0x21, 0x19, 0x11  # qos_class_t
+ROW_ALIGN = 64         # bytes: the row length Core Graphics and Core Animation like best
 
 
 def _sig(fn, restype, *argtypes):
@@ -78,6 +88,12 @@ class _Runtime:
         _sig(cg.CGBitmapContextCreateImage, c_void_p, c_void_p)
         _sig(cg.CGContextDrawImage, None, c_void_p, CGRect, c_void_p)
         _sig(cg.CGContextRelease, None, c_void_p)
+        _sig(cg.CGDataProviderCreateWithData, c_void_p, c_void_p, c_void_p, c_size_t, c_void_p)
+        _sig(cg.CGImageCreate, c_void_p, c_size_t, c_size_t, c_size_t, c_size_t, c_size_t, c_void_p, c_uint32,
+             c_void_p, c_void_p, c_bool, c_int)
+        self.libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        _sig(self.libc.mlock, c_int, c_void_p, c_size_t)
+        _sig(self.libc.pthread_set_qos_class_self_np, c_int, c_uint32, c_int)
         self.srgb = cg.CGColorSpaceCreateWithName(c_void_p.in_dll(cg, "kCGColorSpaceSRGB"))  # kept for good
         self.protos: dict = {}
         self.sels: dict = {}
@@ -85,12 +101,15 @@ class _Runtime:
 
 
 _rt: _Runtime | None = None
+_rt_lock = threading.Lock()  # the decoding thread may be first to need it
 
 
 def rt() -> _Runtime:
     global _rt
     if _rt is None:
-        _rt = _Runtime()
+        with _rt_lock:
+            if _rt is None:
+                _rt = _Runtime()
     return _rt
 
 
@@ -130,12 +149,22 @@ class Pool:
 
 class Strip:
     """A picture of frames decoded once into a premultiplied bitmap, like win.py's Strip. A frame is a CGImage cut
-    out of it that shares its pixels; the alpha channel is kept here to tell which pixels are see-through."""
+    out of it that shares its pixels, all of them cut here, so showing one costs nothing. Props (cols: the columns x0,
+    x1 of the cell they can be in) keep only those columns. Made on the decoding thread (frames.Loader).
 
-    def __init__(self, path: Path, cell: tuple[int, int]):
-        cg = rt().cg
-        self.cell = cell
+    Which pixels are see-through is kept a byte a point (alpha_rows, `density` pixels a side): the pointer is never
+    more precise than a point. A resident picture (keep) lives in memory of its own, locked (mlock) so that a Mac
+    short of memory never compresses or pages it out, and that memory is never given back: Core Animation may still
+    show a frame of it after close(), and resident pictures go only when the pet does."""
+
+    def __init__(self, path: Path, cell: tuple[int, int], cols: tuple[int, int] | None = None, density: int = 1,
+                 keep: bool = False):
+        r = rt()
+        cg = r.cg
+        self.cell, self.density = cell, density
         self.frames: dict[tuple[int, int], int] = {}  # where the cell starts in the picture -> its CGImage
+        self.image = self.memory = None
+        self.locked = False
         provider = cg.CGDataProviderCreateWithFilename(os.fsencode(path))
         png = cg.CGImageCreateWithPNGDataProvider(provider, None, True, 0) if provider else None
         if provider:
@@ -144,45 +173,98 @@ class Strip:
             raise OSError(f"{Path(path).name} could not be read")
         try:
             w, h = cg.CGImageGetWidth(png), cg.CGImageGetHeight(png)
-            ctx = cg.CGBitmapContextCreate(None, w, h, 8, w * 4, rt().srgb, BGRA)
-            if not ctx:
-                raise OSError(f"no {w}x{h} bitmap for {Path(path).name}")
-            try:
-                cg.CGContextDrawImage(ctx, CGRect(0, 0, w, h), png)
-                # rows top to bottom, B G R A each: every fourth byte from the fourth is the alpha
-                stride = cg.CGBitmapContextGetBytesPerRow(ctx)
-                data = ctypes.string_at(cg.CGBitmapContextGetData(ctx), stride * h)
-                self.alpha_rows = b"".join(data[r * stride:r * stride + w * 4][3::4] for r in range(h))
-                self.image = cg.CGBitmapContextCreateImage(ctx)  # its own copy of the pixels
-            finally:
-                cg.CGContextRelease(ctx)
+            x0 = 0
+            if cols:  # on whole points, so the alpha below has whole points too
+                x0 = max(0, cols[0] - cols[0] % density)
+                x1 = min(w, -(-cols[1] // density) * density)
+                w_kept = max(density, x1 - x0)
+            else:
+                w_kept = w
+            self.x0, self.size, self.cropped = x0, (w_kept, h), cols is not None
+            self._draw(png, w, h, keep)
+            self._cut()
+        except BaseException:
+            self.close()  # whatever was made by then (a resident one's memory stays: see the top)
+            raise
         finally:
             cg.CGImageRelease(png)
+
+    def _draw(self, png, w: int, h: int, keep: bool):
+        r = rt()
+        cg = r.cg
+        wk = self.size[0]
+        row = -(-wk * 4 // ROW_ALIGN) * ROW_ALIGN
+        data = None
+        if keep:
+            self.memory = mmap.mmap(-1, row * h)  # zeroed by the system, page by page
+            _kept_for_good.append(self.memory)  # never unmapped, whatever becomes of this Strip (see the top)
+            data = ctypes.addressof(ctypes.c_char.from_buffer(self.memory))
+            self.locked = r.libc.mlock(data, row * h) == 0
+            if not self.locked:
+                say_once(f"pictures not locked in memory (errno {ctypes.get_errno()})")
+        ctx = cg.CGBitmapContextCreate(data, wk, h, 8, row, r.srgb, BGRA)
+        if not ctx:
+            raise OSError(f"no {wk}x{h} bitmap")
+        try:
+            cg.CGContextDrawImage(ctx, CGRect(-self.x0, 0, w, h), png)  # the kept columns only: the rest falls off
+            if keep:  # an image over this very memory (no copy), which stays for good (see the top)
+                provider = cg.CGDataProviderCreateWithData(None, data, row * h, None)
+                self.image = cg.CGImageCreate(wk, h, 8, 32, row, r.srgb, BGRA, provider, None, True, 0)
+                cg.CGDataProviderRelease(provider)
+            else:
+                self.image = cg.CGBitmapContextCreateImage(ctx)  # its own copy of the pixels
+        finally:
+            cg.CGContextRelease(ctx)
         if not self.image:
-            raise OSError(f"{Path(path).name} could not be decoded")
-        self.size = (w, h)
+            raise OSError("the picture could not be decoded")
+        d = self.density
+        aw, ah = wk // d, h // d
+        actx = cg.CGBitmapContextCreate(None, aw, ah, 8, 0, None, ALPHA_ONLY)
+        if not actx:
+            raise OSError(f"no {aw}x{ah} alpha bitmap")
+        try:
+            cg.CGContextDrawImage(actx, CGRect(0, 0, aw, ah), self.image)  # rows top to bottom, a point each
+            arow = cg.CGBitmapContextGetBytesPerRow(actx)
+            raw = ctypes.string_at(cg.CGBitmapContextGetData(actx), arow * ah)
+        finally:
+            cg.CGContextRelease(actx)
+        self.alpha_rows = raw if arow == aw else b"".join(raw[i * arow:i * arow + aw] for i in range(ah))
+        self.alpha_size = (aw, ah)
+
+    def _cut(self):
+        """Every cell as a CGImage of its own, keyed by where it starts in the picture (as sprites.Layer.at says)."""
+        cg = rt().cg
+        cw, ch = self.cell
+        wk, h = self.size
+        across = range(0, wk - cw + 1, cw) if wk >= cw else [0]
+        for y in range(0, h - ch + 1, ch):
+            for x in across:
+                img = cg.CGImageCreateWithImageInRect(self.image, CGRect(x, y, min(cw, wk), ch))
+                if not img:
+                    raise OSError(f"no cell at {x},{y}")
+                self.frames[(0 if self.cropped else x, y)] = img  # props: one column of cells
 
     @property
     def nbytes(self) -> int:
-        return self.size[0] * self.size[1] * 5  # the bitmap and its alpha channel
+        return self.size[0] * self.size[1] * 4 + len(self.alpha_rows)
 
     def frame(self, x: int, y: int) -> int:
-        """The cell whose top left corner is (x, y), as a CGImage (top-left based, as the pictures are)."""
+        """The cell whose top left corner is (x, y) in the picture, as a CGImage (top-left based, as the pictures
+        are); for props, (x, y) of the cell they belong to."""
         img = self.frames.get((x, y))
-        if img is None:
-            cw, ch = self.cell
-            img = rt().cg.CGImageCreateWithImageInRect(self.image, CGRect(x, y, cw, ch))
-            if not img:
-                raise OSError(f"no cell at {x},{y}")
-            self.frames[(x, y)] = img
+        if not img:
+            raise OSError(f"no cell at {x},{y}")
         return img
 
     def alpha(self, x: int, y: int) -> int:
-        w, h = self.size
-        return self.alpha_rows[y * w + x] if 0 <= x < w and 0 <= y < h else 0
+        """The alpha at pixel (x, y) of the picture (0 off it, or off the columns kept)."""
+        aw, ah = self.alpha_size
+        ax, ay = (x - self.x0) // self.density, y // self.density
+        return self.alpha_rows[ay * aw + ax] if 0 <= x - self.x0 < self.size[0] and 0 <= ay < ah and ax < aw else 0
 
     def close(self):
-        """Core Animation keeps its own reference to a frame it shows, so this is safe at any time."""
+        """Core Animation keeps its own reference to a frame it shows, so this is safe at any time. A resident
+        picture's memory stays (see the top)."""
         cg = rt().cg
         for img in self.frames.values():
             cg.CGImageRelease(img)
@@ -190,6 +272,49 @@ class Strip:
         if self.image:
             cg.CGImageRelease(self.image)
             self.image = None
+
+
+_said: set[str] = set()
+_kept_for_good: list = []  # resident pictures' memory: Core Animation may show it until the process ends
+
+
+def say_once(what: str):
+    if what not in _said:
+        _said.add(what)
+        print("pet keep-up:", what, flush=True)
+
+
+def thread_qos(qos: int, who: str):
+    """This thread's quality of service: how soon macOS runs it when the processors are busy, and on which ones
+    (an Apple-silicon Mac keeps the lower classes on its slower cores)."""
+    err = rt().libc.pthread_set_qos_class_self_np(qos, 0)
+    if err:
+        say_once(f"no QoS for the {who} thread (error {err})")
+
+
+def decoder_qos(urgent: bool):
+    """The decoding thread: right behind her main thread for a picture it waits for, otherwise below what the user
+    is doing (filling the resident pictures after a start)."""
+    thread_qos(QOS_USER_INITIATED if urgent else QOS_UTILITY, "decoding")
+
+
+def keep_up():
+    """No App Nap and precise timers for as long as the pet runs (ACTIVITY), and her main thread, which shows every
+    frame, as an interactive one. The activity token is kept for the life of the process."""
+    global _activity
+    with Pool():
+        info = send(cls("NSProcessInfo"), "processInfo")
+        reason = send(cls("NSString"), "stringWithUTF8String:", b"KOL Mail desktop pet animation",
+                      argtypes=(c_char_p,))
+        token = send(info, "beginActivityWithOptions:reason:", ACTIVITY, reason, argtypes=(c_uint64, c_void_p))
+        if token:
+            _activity = send(token, "retain")
+        else:
+            say_once("macOS gave no activity: App Nap may slow her down")
+    thread_qos(QOS_USER_INTERACTIVE, "main")
+
+
+_activity = None
 
 
 def find_window(title: str) -> int:
@@ -295,28 +420,52 @@ class Layers:
             send(tk_layer, "setOpacity:", 0.0, restype=None, argtypes=(c_float,))
             send(transaction, "commit", restype=None)
         self.ignoring: bool | None = None
+        self.size = size
+        self.span = (0.0, 1.0)  # the part of her width the props' layer covers (a fraction at each side)
 
-    def show(self, base: int, over: int | None):
+    def over_rect(self) -> CGRect:
+        """The props' layer: the columns its pictures keep (Strip's cols), the whole height. Only x is set off,
+        which reads the same whichever way up the layers count y."""
+        w, h = self.size
+        return CGRect(w * self.span[0], 0, w * (self.span[1] - self.span[0]), h)
+
+    def show(self, base: int, over: int | None, span: tuple[float, float] = (0.0, 1.0)):
         """One frame, all at once. Layers fade a new picture in over a quarter of a second unless told not to,
-        which would be trails of another kind."""
+        which would be trails of another kind. span: the part of her width the props' picture covers."""
         transaction = cls("CATransaction")
         with Pool():
             send(transaction, "begin", restype=None)
             send(transaction, "setDisableActions:", True, restype=None, argtypes=(c_bool,))
+            if over is not None and span != self.span:
+                self.span = span
+                send(self.over, "setFrame:", self.over_rect(), restype=None, argtypes=(CGRect,))
             send(self.base, "setContents:", base, restype=None, argtypes=(c_void_p,))
             send(self.over, "setContents:", over, restype=None, argtypes=(c_void_p,))
             send(transaction, "commit", restype=None)
+
+    @contextlib.contextmanager
+    def together(self):
+        """What is shown and sized inside it reaches the screen at once (one transaction round the others, which
+        nest in it): the window grown for her move and its first bigger frame, never a frame stretched in between."""
+        transaction = cls("CATransaction")
+        with Pool():
+            send(transaction, "begin", restype=None)
+            send(transaction, "setDisableActions:", True, restype=None, argtypes=(c_bool,))
+            try:
+                yield
+            finally:
+                send(transaction, "commit", restype=None)
 
     def resize(self, size: tuple[int, int]):
         """小 中 大. The view follows the window by itself, by its autoresizing mask (were its frame set here too, it
         would grow twice over should Tk resize the window later); the layers are told, and a frame fills its layer."""
         transaction = cls("CATransaction")
-        rect = CGRect(0, 0, *size)
+        self.size = size
         with Pool():
             send(transaction, "begin", restype=None)
             send(transaction, "setDisableActions:", True, restype=None, argtypes=(c_bool,))
-            for layer in (self.base, self.over):
-                send(layer, "setFrame:", rect, restype=None, argtypes=(CGRect,))
+            send(self.base, "setFrame:", CGRect(0, 0, *size), restype=None, argtypes=(CGRect,))
+            send(self.over, "setFrame:", self.over_rect(), restype=None, argtypes=(CGRect,))
             send(transaction, "commit", restype=None)
 
     def click_through(self, ignore: bool):

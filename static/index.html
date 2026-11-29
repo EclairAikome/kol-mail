@@ -208,7 +208,7 @@
   .readbar select, #folderParent, .compose select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
   /* the folder tree, its menu and the mails dragged onto it */
   nav .fold { position: relative; }
-  nav .fold button.box { padding-right: 30px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  nav .fold button.box { padding-right: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   nav .fold button.more { position: absolute; right: 2px; top: 3px; width: auto; display: inline-block; padding: 2px 7px; border-radius: 4px; color: var(--muted); opacity: 0; }
   nav .fold:hover button.more, nav .fold button.more:focus-visible { opacity: 1; }  /* still reachable with Tab */
   nav .fold button.more:hover { background: var(--accent-soft); color: var(--accent); }
@@ -367,6 +367,162 @@
   .mailpreview .pvhead { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 10px; background: var(--bg); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
   .mailpreview .pvhead .act { padding: 1px 10px; font-size: 12px; }
   .mailpreview iframe { display: block; width: 100%; height: 380px; border: 0; background: #fff; }
+  /* ---------------- the folder tree, Outlook-like: line icons for the system folders, a pill for the one shown */
+  nav { padding: 10px 8px; }
+  nav button.box { display: flex; align-items: center; gap: 10px; border-radius: 6px; padding: 6px 10px; margin: 1px 0; position: relative; transition: background-color .12s, color .12s; }
+  nav button.box:hover { background: color-mix(in srgb, var(--accent-soft) 70%, transparent); }
+  nav button.box.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  nav button.box.on::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 2px; background: var(--accent); }
+  nav .ico { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; opacity: .85; }
+  nav button.box.on .ico { opacity: 1; }
+  nav .ico.blank { visibility: hidden; }
+  nav button.box .lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  nav button .n { float: none; margin: 0 0 0 auto; flex: none; background: none; color: var(--accent); padding: 0; font-weight: 600; font-size: 12px; line-height: inherit; }
+  nav .flagbox .n { background: none; color: var(--bad); }
+  nav .fold button.more { top: 5px; right: 4px; }
+  nav .fold:hover button.box .n { visibility: hidden; }  /* the ⋯ button takes its place */
+  nav #newFolderBtn { margin: 12px 10px; border: 0; color: var(--muted); padding: 4px 10px; border-radius: 6px; }
+  nav #newFolderBtn:hover { color: var(--accent); background: var(--accent-soft); }
+  /* ---------------- the list: an avatar per row that turns into a check box, an action bar while rows are picked */
+  .listbar { min-height: 41px; flex-wrap: wrap; z-index: 5; }  /* above the rows, whose avatar and check box are positioned */
+  .listbar #count { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .listbar label { white-space: nowrap; }
+  #pickAll { position: relative; z-index: 1; margin: 0 2px 0 4px; width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+  #selBar { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px 3px; flex-wrap: wrap; color: var(--text); }
+  body.picking .listbar { background: var(--accent-soft); }
+  body.picking .listbar > :not(#pickAll):not(#selBar) { display: none; }
+  #selBar[hidden] { display: none; }
+  #selCount { font-weight: 600; color: var(--accent); white-space: nowrap; margin-right: 6px; }
+  #selBar .sb { display: inline-flex; align-items: center; justify-content: center; border: 1px solid transparent; background: none; color: var(--text); width: 30px; height: 28px; padding: 0; border-radius: 6px; cursor: pointer; flex: none; }
+  #selBar .sb svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  #selBar .sb.on { color: var(--bad); }
+  #selBar .sb:hover, #selBar .movewrap:focus-within { background: var(--panel); border-color: var(--line); }
+  #selBar .sb.danger:hover { color: var(--bad); border-color: var(--bad); }
+  #selBar .sb.x { margin-left: auto; color: var(--muted); }
+  #selBar .sb[hidden] { display: none; }
+  #selBar .movewrap { position: relative; }
+  #selBar .movewrap select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font: inherit; font-size: 13px; }
+  #selCount { font-size: 12px; }
+  .row { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 0 8px; align-items: start; padding: 10px 12px 10px 10px; }
+  .row .rmain { min-width: 0; }
+  .row .lead { position: relative; width: 32px; height: 32px; margin-top: 2px; }
+  .avatar { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 50%; color: #fff; font-weight: 600; font-size: 15px; flex: none; user-select: none; letter-spacing: .3px; }
+  .avatar.own { background: var(--accent); color: var(--on-accent); }
+  .avatar.sm { width: 32px; height: 32px; font-size: 12.5px; }
+  .row .pick { position: absolute; inset: 0; margin: auto; width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; opacity: 0; }
+  .row:hover .pick, .row.picked .pick, body.picking .row .pick { opacity: 1; }
+  .row:hover .avatar, .row.picked .avatar, body.picking .row .avatar { opacity: 0; }
+  .row.picked { background: color-mix(in srgb, var(--accent-soft) 85%, var(--row-bg)); box-shadow: inset 3px 0 0 var(--accent); }
+  .row.on { background: var(--accent-soft); }
+  .row .top { align-items: baseline; }
+  .row .from { font-size: 13.5px; }
+  .row .subj { font-size: 13px; margin-top: 1px; }
+  .row.unread .subj { color: var(--accent); }
+  .row.unread .from::before { display: none; }
+  .row.unread { box-shadow: inset 3px 0 0 var(--accent); }
+  /* ---------------- a mail of the conversation: Outlook's header */
+  .mhead { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 12px; align-items: start; margin: 4px 0 10px; }
+  .mwho { min-width: 0; font-size: 13px; line-height: 1.5; }
+  .mfrom { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .mfrom b { font-size: 15px; font-weight: 600; }
+  .mfrom .addr { color: var(--muted); font-size: 12px; }
+  .mline { color: var(--muted); overflow-wrap: anywhere; }
+  .mline[hidden] { display: none; }
+  .mline .lbl { margin-right: 6px; }
+  .mline .ppl { color: var(--text); }
+  .mline .person { cursor: default; border-bottom: 1px dotted transparent; }
+  .mline .person:hover { border-bottom-color: var(--muted); }
+  .mwho .personline { color: var(--muted); font-size: 12px; }
+  .mside { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+  .macts { display: flex; gap: 2px; flex-wrap: wrap; justify-content: flex-end; }
+  .mact { display: inline-flex; align-items: center; gap: 5px; border: 1px solid transparent; background: none; color: var(--text); font: inherit; font-size: 13px; padding: 3px 8px; border-radius: 6px; cursor: pointer; white-space: nowrap; transition: background-color .12s, border-color .12s; }
+  .mact svg { width: 17px; height: 17px; fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .mact:hover:not(:disabled) { background: var(--accent-soft); }
+  .mact:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .mact.icon { padding: 3px 5px; }
+  .mact.icon svg { stroke: var(--muted); }
+  .mact[aria-expanded="true"] { background: var(--accent-soft); }
+  .mact[aria-expanded="true"] svg { stroke: var(--accent); }
+  .mdate { color: var(--muted); font-size: 12px; white-space: nowrap; padding-right: 6px; }
+  .mdetails { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: -2px 0 12px 52px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 18px rgba(0, 0, 0, .08); font-size: 13px; }
+  .mdetails[hidden] { display: none; }
+  .mdetails .k { color: var(--muted); text-align: right; white-space: nowrap; }
+  .mdetails .v { overflow-wrap: anywhere; }
+  .mdetails .v.warn { color: var(--warn); }
+  .mdetails .v.muted { color: var(--muted); }
+  details.msg .cols .pane h3 button.act { padding: 1px 9px; font-size: 12px; font-weight: normal; }
+  .body.htmlbody { white-space: normal; }
+  iframe.mailframe { display: block; width: 100%; height: 60px; border: 0; background: #fff; border-radius: 6px; }
+  /* ---------------- files of a mail: pictures first as tiles, then the other files as cards */
+  .atts { display: block; margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+  .atts:empty { display: none; }
+  .atthead { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .atthead svg, .attfile .dl svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .attpics { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
+  .attpic { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 0; overflow: hidden; cursor: zoom-in; text-align: left; font: inherit; color: var(--text); transition: border-color .12s, box-shadow .12s, transform .12s; }
+  .attpic:hover:not(:disabled) { border-color: var(--accent); box-shadow: 0 4px 14px rgba(0, 0, 0, .1); transform: translateY(-1px); }
+  .attpic:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .attpic:disabled { cursor: not-allowed; }
+  .attpic .thumb { display: flex; align-items: center; justify-content: center; height: 110px; background: #fff repeating-conic-gradient(#f2f2f2 0 25%, #fff 0 50%) 0 0 / 16px 16px; color: var(--muted); font-size: 12px; overflow: hidden; }
+  .attpic .thumb.loading { background: var(--bg); }
+  .attpic .thumb.loading::after { content: "载入中…"; }
+  .attpic .thumb.failed { background: var(--bg); color: var(--bad); }
+  .attpic .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .attpic .cap, .attfile .info { display: flex; flex-direction: column; min-width: 0; padding: 5px 9px 6px; }
+  .attpic .nm, .attfile .nm { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attpic .sz, .attfile .sz { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attfiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
+  .attfile { display: flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 6px 6px 8px; background: var(--panel); cursor: pointer; min-width: 0; transition: border-color .12s, background-color .12s; }
+  .attfile:hover { border-color: var(--accent); }
+  .attfile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .attfile .info { flex: 1; padding: 0 4px; }
+  .attfile .dl { border: 0; background: none; color: var(--muted); padding: 5px; border-radius: 6px; cursor: pointer; display: inline-flex; }
+  .attfile .dl:hover { color: var(--accent); background: var(--accent-soft); }
+  .attfile.busy { opacity: .65; cursor: progress; }
+  .attfile.blocked { cursor: help; border-style: dashed; }
+  .attfile.blocked .sz { color: var(--bad); }
+  .ficon { flex: none; display: inline-flex; align-items: flex-end; justify-content: center; width: 30px; height: 36px; border-radius: 3px 9px 3px 3px; font: 700 9px/1 "Segoe UI", sans-serif; letter-spacing: .2px; color: #fff; padding-bottom: 5px; background: #8a94a3; }
+  .ficon.pdf { background: #d9443a; } .ficon.doc { background: #2b6fd6; } .ficon.xls { background: #1e8a4c; }
+  .ficon.ppt { background: #d76a2a; } .ficon.zip { background: #7c6a4f; } .ficon.vid { background: #7d4fc9; }
+  .ficon.aud { background: #c24a8d; } .ficon.txt { background: #5f6b7a; }
+  /* the picture preview: dark stage, toolbar with 下载 / 打印 */
+  #attPreview { position: fixed; inset: 0; z-index: 60; background: rgba(18, 20, 24, .88); display: flex; flex-direction: column; }
+  #attPreview[hidden] { display: none; }
+  #attPreview .pvbar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; background: #fff; color: #1d2228; box-shadow: 0 2px 10px rgba(0, 0, 0, .25); }
+  #attPreview .pvname { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  #attPreview .pvsize, #attPreview .pvpos { color: #6b7380; font-size: 12px; white-space: nowrap; }
+  #attPreview .pvpos { margin-right: auto; }
+  #attPreview .pvbar button { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; color: #1d2228; font: inherit; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  #attPreview .pvbar button:hover { background: #eef1f5; }
+  #attPreview .pvbar svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  #attPreview .pvstage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; padding: 24px 70px; }
+  #attPreview .pvstage img { max-width: 100%; max-height: 100%; object-fit: contain; box-shadow: 0 10px 40px rgba(0, 0, 0, .45); background: #fff; }
+  #attPreview .pvmsg { color: #d7dbe0; }
+  #attPreview .pvnav { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 64px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, .12); color: #fff; font-size: 32px; cursor: pointer; }
+  #attPreview .pvnav:hover { background: rgba(255, 255, 255, .24); }
+  #attPreview .pvnav[data-a="prev"] { left: 14px; } #attPreview .pvnav[data-a="next"] { right: 14px; }
+  #attPreview .pvnav[hidden] { display: none; }
+  body.previewing #fbBtn { display: none; }
+  .forwarding [data-f="replybox"] { display: none !important; }
+  .row { user-select: none; }
+  .row .pick:focus-visible { opacity: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
+  .row:has(.pick:focus-visible) .avatar { opacity: 0; }
+  iframe.printframe { position: fixed; right: 0; bottom: 0; width: 0; height: 0; border: 0; }
+  /* 转发 */
+  .reply.forward h3 { margin: 0 0 8px; font-size: 14px; }
+  .reply.forward .rcpt { grid-template-columns: 56px 1fr; }
+  .reply.forward label.fl { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  .reply.forward select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  .fwdfiles { display: flex; flex-direction: column; gap: 4px; }
+  .fwdfile { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 3px 6px; border-radius: 6px; cursor: pointer; }
+  .fwdfile:hover { background: var(--accent-soft); }
+  .fwdfile .ficon { width: 22px; height: 26px; font-size: 7px; padding-bottom: 3px; }
+  .fwdfile .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .fwdfile .sz { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .fwdfile.blocked { color: var(--muted); cursor: not-allowed; }
+  .fquote { margin: 10px 0 4px; }
+  .fquote summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+  .fquote .body { max-height: 240px; overflow: auto; font-size: 12px; color: var(--muted); border-left: 2px solid var(--line); padding: 4px 10px; margin-top: 6px; }
   /* Window sizes. Wide: more room for the list, and the reading column stops growing where lines get too long to
      read. Medium: the original and its Chinese under each other. Narrow (half a laptop screen, a phone-sized
      window): one pane at a time, the folders as a strip on top, the list, and a mail opened over it with a way back. */
@@ -398,6 +554,9 @@
     #searchForm { flex: 1 1 100%; order: 5; }
     details.msg > summary { flex-wrap: wrap; }
     details.msg > summary .when { margin-left: 0; }
+    .mhead { grid-template-columns: 40px minmax(0, 1fr); }
+    .mside { grid-column: 1 / -1; align-items: flex-start; }
+    .mdetails { margin-left: 0; }
     table.pairs, table.pairs tbody, table.pairs tr, table.pairs td { display: block; width: 100%; }  /* the Chinese under its paragraph */
     table.pairs tr { border-top: 1px solid var(--line); }
     table.pairs td { border-top: 0; }
@@ -694,10 +853,28 @@ try {
   <details class="msg">
     <summary><span class="who" data-f="who"></span><span class="preview" data-f="preview"></span><span class="when" data-f="when"></span></summary>
     <div class="inner">
-      <div class="meta"><span class="replyacts"><button class="act" data-f="replyOne" type="button" title="回复这一封：收件人是它的发件人">回复</button><button class="act" data-f="replyAll" type="button" title="回复这一封：收件人是它的发件人，它的其他收件人进抄送">回复全部</button></span>
-        发件人 <b data-f="from"></b> · 收件人 <span data-f="to"></span><span class="personline" data-f="person"></span></div>
+      <div class="mhead">
+        <span class="avatar" data-f="avatar" aria-hidden="true"></span>
+        <div class="mwho">
+          <div class="mfrom"><b data-f="fromName"></b><span class="addr" data-f="fromAddr"></span></div>
+          <div class="mline"><span class="lbl">收件人</span><span class="ppl" data-f="to"></span></div>
+          <div class="mline" data-f="ccLine" hidden><span class="lbl">抄送</span><span class="ppl" data-f="cc"></span></div>
+          <div class="mline" data-f="bccLine" hidden><span class="lbl">密送</span><span class="ppl" data-f="bcc"></span></div>
+          <div class="personline" data-f="person"></div>
+        </div>
+        <div class="mside">
+          <div class="macts">
+            <button class="mact" data-f="replyOne" type="button" title="回复这一封：收件人是它的发件人"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 5 3 10l5 5M3.5 10H12a5 5 0 0 1 5 5v1"/></svg>回复</button>
+            <button class="mact" data-f="replyAll" type="button" title="回复这一封：收件人是它的发件人，它的其他收件人进抄送"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5 5 10l5 5M6 5l-5 5 5 5M5.5 10H13a5 5 0 0 1 5 5v1"/></svg>全部回复</button>
+            <button class="mact" data-f="forward" type="button" title="把这一封转发给别人，原附件可以一起带上"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12 5l5 5-5 5M16.5 10H8a5 5 0 0 0-5 5v1"/></svg>转发</button>
+            <button class="mact icon" data-f="detailsBtn" type="button" title="邮件详情：完整地址、发送服务器、签名域、加密" aria-expanded="false"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M10 9v5M10 6.2v.1"/></svg></button>
+          </div>
+          <div class="mdate" data-f="date"></div>
+        </div>
+      </div>
+      <div class="mdetails" data-f="details" hidden></div>
       <div class="cols">
-        <div class="pane"><h3>原文 <span data-f="lang"></span></h3><div class="body" data-f="body"></div></div>
+        <div class="pane"><h3><span>原文 <span data-f="lang"></span></span><button class="act" data-f="remoteBtn" type="button" hidden title="这封邮件里有来自网络的图片。为防止对方知道你打开了邮件，默认不载入">显示外部图片</button></h3><div class="body" data-f="body"></div></div>
         <div class="pane zhpane" data-f="zhpane"><h3>中文译文 <button class="act" data-f="retranslate">重新翻译</button></h3>
           <div data-f="zhsubject" class="note"></div><div class="body" data-f="zh"></div></div>
       </div>
@@ -809,6 +986,7 @@ try {
   </div>
 </template>
 
+<script src="/static/mailview.js"></script>
 <script>
 const $ = (s, r = document) => r.querySelector(s);
 const st = { mailbox: "INBOX", page: 1, total: 0, current: null, listSeq: 0, loadingMore: false, threads: new Map(), search: null,
@@ -1000,9 +1178,11 @@ function folderItem(f, depth) {
   const wrap = document.createElement("div"); wrap.className = "fold" + (f === FLAGGED ? " flagbox" : "");
   const b = document.createElement("button"); b.type = "button";
   b.className = "box" + (f === st.mailbox && !st.search ? " on" : "");
-  b.dataset.box = f; b.textContent = (f === FLAGGED ? "⚑ " : "") + folderLabel(f);
+  b.dataset.box = f;
+  const label = document.createElement("span"); label.className = "lbl"; label.textContent = folderLabel(f);
+  b.append(folderIcon(f), label);  // mailview.js: Outlook's line icons for the system folders only
   b.title = f === FLAGGED ? "所有文件夹里标记过的邮件" : f;
-  b.style.paddingLeft = 14 + depth * 16 + "px";
+  b.style.paddingLeft = 10 + depth * 16 + "px";
   b.onclick = safe(() => showFolder(f));
   wrap.append(b);
   if (f === FLAGGED) return wrap;
@@ -1207,7 +1387,7 @@ async function switchAccount(name, mailbox = "INBOX") {
   try { localStorage.setItem(ACCOUNT_KEY, name); } catch { /* remembered for this page only */ }
   if (st.current) { clearInterval(st.current.poll); st.current.urls.forEach(u => URL.revokeObjectURL(u)); st.current = null; }
   $("#reader").innerHTML = '<div class="empty">选择一封邮件</div>';
-  st.search = null; $("#q").value = ""; st.mailbox = mailbox;
+  st.search = null; $("#q").value = ""; st.mailbox = mailbox; clearPicks();
   st.unreadCounts = {}; st.flagCount = 0; st.valveUnseen = 0; st.valveOn = false;  // the other mailbox's numbers must not show on this one's folders
   renderAccounts(st.accounts || []);
   await loadFolders(); await showFolder(mailbox); await loadStatus();
@@ -1380,6 +1560,7 @@ function showList() {
 // Highlight at once, paint the server's cached list, then refresh it quietly in the background.
 async function showFolder(f) {
   showList();
+  if (f !== st.mailbox || st.search) clearPicks();  // mailview.js: what was picked belongs to the list left
   if (st.search) { st.search = null; $("#q").value = ""; }
   st.mailbox = f; st.page = 1;
   $("#moreNote").textContent = ""; $("#more").disabled = false; $("#more").textContent = "加载更多";
@@ -1440,7 +1621,8 @@ async function loadMore() {
 }
 
 // One row per conversation: rows come newest first, so the first message seen is the row's face and later
-// (older) ones only bump its counter. Search results span folders, so each row carries its own mailbox.
+// (older) ones only bump its counter. Search results come best match first (app.py api_search), so there the face
+// is the conversation's best-matching mail. Search results span folders, so each row carries its own mailbox.
 function renderRows(emails, append, search) {
   const box = $("#rows"); if (!append) { box.textContent = ""; st.threads = new Map(); }
   const hideOn = $("#hideSelf").checked;
@@ -1500,11 +1682,15 @@ function renderRows(emails, append, search) {
     });
     row.addEventListener("dragend", () => { st.dragging = null; document.querySelectorAll("nav button.drop").forEach(b => b.classList.remove("drop")); });
     const subj = document.createElement("div"); subj.className = "subj"; subj.textContent = e.subject || "(无主题)";
-    row.append(top, subj);
-    if (e.subject_zh) { const zh = document.createElement("div"); zh.className = "zh"; zh.textContent = e.subject_zh; row.append(zh); }
-    row.onclick = () => openMessage(e.email_id, row, mailbox);
+    const rmain = document.createElement("div"); rmain.className = "rmain";
+    rmain.append(top, subj);
+    if (e.subject_zh) { const zh = document.createElement("div"); zh.className = "zh"; zh.textContent = e.subject_zh; rmain.append(zh); }
+    row.append(rowLead(g, e, mailbox), rmain);  // mailview.js: the avatar, a check box on hover
+    // Ctrl/Shift-click picks the row (mailview.js) instead of opening it, as in Outlook
+    row.onclick = ev => (ev.ctrlKey || ev.metaKey || ev.shiftKey) ? pickRow(g, ev.shiftKey) : openMessage(e.email_id, row, mailbox);
     box.append(row);
   }
+  paintSelBar();
 }
 
 // ---------------------------------------------------------------- flags
@@ -1622,6 +1808,7 @@ async function runSearch(q) {
   q = q.trim();
   if (!q) { if (st.search) await showFolder(st.mailbox); return; }
   showList();
+  if (!st.search || st.search.q !== q) clearPicks();  // mailview.js
   const search = { q, results: [], done: false };
   st.search = search; st.listSeq++;
   document.querySelectorAll("#folders button").forEach(b => b.classList.remove("on"));
@@ -1646,7 +1833,9 @@ async function runSearch(q) {
   const name = f => FOLDER_NAMES[f] || f;
   const notes = [];
   if ((all.failed || []).length) notes.push(`${all.failed.map(name).join("、")} 没搜成功`);
-  if ((all.capped || []).length) notes.push(`${all.capped.map(name).join("、")} 命中太多，只列出最新 50 封，可以换个更具体的关键词`);
+  if ((all.capped || []).length) notes.push(`${all.capped.map(name).join("、")} 在服务器上命中太多，正文里的结果只看了最新 50 封，可以换个更具体的关键词`);
+  // mails whose body is not cached here: the server found the letters somewhere, maybe inside another word
+  if (all.loose) notes.push(`其中 ${all.loose} 封是服务器在正文里找到这几个字母，没法确认是这个词，排在后面`);
   search.note = notes.join("；");
   showSearch();
 }
@@ -1763,112 +1952,6 @@ function previewText(m) {
   return text.replace(/\s+/g, " ").slice(0, 140);
 }
 
-// Attachments are fetched with the API header (a plain <img src> could not send it), then shown from a blob URL.
-function attachmentUrl(m, name) {
-  return `/api/attachment?mailbox=${encodeURIComponent(m.mailbox)}&id=${m.email_id}&name=${encodeURIComponent(name)}`;
-}
-
-async function fetchAttachment(ctx, m, name) {
-  const r = await fetch(attachmentUrl(m, name), { headers: kolHeaders() });
-  if (!r.ok) { const d = await r.json().catch(() => ({})); const err = new Error(d.error || r.statusText); err.blocked = !!d.blocked; throw err; }
-  const blob = await r.blob();
-  const url = URL.createObjectURL(blob);
-  if (st.current !== ctx) { URL.revokeObjectURL(url); throw new Error("已切换到别的会话"); }
-  ctx.urls.push(url);
-  return { url, image: blob.type.startsWith("image/") };
-}
-
-const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
-// Only these types are accepted; the server enforces the same list, checks the real bytes and contents, and runs a
-// Windows Defender scan. This copy only lets the page say "refused" without fetching anything.
-const ALLOWED_EXT = /\.(pdf|png|jpe?g|gif|webp|txt|docx|xlsx|pptx|zip|mp4|mov|m4v)$/i;
-const AUTO_IMAGES = 6;
-
-// The sender chooses the file name: drop bidi/control characters (which can disguise "fdp.exe" as ".pdf").
-function safeName(name) {
-  return (name || "附件").replace(/[\u0000-\u001f\u007f​-‏‪-‮⁦-⁩﻿]/g, "").trim() || "附件";
-}
-function attachmentAllowed(shown) {
-  return ALLOWED_EXT.test(shown.split(":")[0].replace(/[.\s　 ]+$/, ""));
-}
-
-function blockedChip(shown, why) {
-  const n = document.createElement("span"); n.className = "file blocked";
-  n.textContent = `已拦截 ${shown}`; n.title = why;
-  return n;
-}
-
-function renderAttachments(ctx, m, box) {
-  if (!m.attachments.length || box.dataset.loaded) return;
-  box.dataset.loaded = "1";
-  const counts = {};
-  m.attachments.forEach(n => { counts[n] = (counts[n] || 0) + 1; });
-  let autoLeft = AUTO_IMAGES;
-  const done = new Set();
-  for (const name of m.attachments) {
-    if (done.has(name)) continue;  // the mail backend can only fetch the first of several same-named files
-    done.add(name);
-    const shown = safeName(name);
-    if (counts[name] > 1) {
-      const n = document.createElement("span"); n.className = "note";
-      n.textContent = `有 ${counts[name]} 个同名附件“${shown}”，这里只能显示第一个，其余请到邮箱客户端查看。`;
-      box.append(n);
-    }
-    if (!attachmentAllowed(shown)) {
-      box.append(blockedChip(shown, "只收 PDF、图片、文本、Word/Excel/PowerPoint、zip 和视频。其他类型（程序、脚本、快捷方式、带宏的 Office、网页、rar/7z 等）常被用来传病毒，不提供下载。确实需要请让对方换成 PDF 或图片。"));
-    } else if (IMAGE_EXT.test(shown) && autoLeft-- > 0) {
-      const slot = document.createElement("span"); slot.className = "note"; slot.textContent = "检查并载入图片 " + shown + "…";
-      box.append(slot);
-      fetchAttachment(ctx, m, name).then(({ url, image }) => {
-        if (image) {
-          const img = document.createElement("img"); img.src = url; img.alt = shown; img.title = shown + "（点击查看原图）";
-          img.onclick = () => window.open(url, "_blank", "noopener");
-          slot.replaceWith(img, saveButton(ctx, m, name, shown));
-        } else {
-          URL.revokeObjectURL(url);
-          slot.replaceWith(saveButton(ctx, m, name, shown));
-        }
-      }).catch(e => {
-        if (e.blocked) { slot.replaceWith(blockedChip(shown, e.message)); return; }
-        slot.className = "note err"; slot.textContent = shown + " 载入失败：" + e.message;
-      });
-    } else {
-      box.append(saveButton(ctx, m, name, shown));
-    }
-  }
-}
-
-// Nothing is downloaded until clicked. The server checks the file (type, contents, Defender scan) and says what to
-// watch out for; after the user confirms, it copies the file into Downloads itself and marks it as coming from the
-// internet, so Office opens it in Protected View and Windows SmartScreen applies (a browser download from this local
-// page might not get that mark).
-function saveButton(ctx, m, name, shown) {
-  const b = document.createElement("button"); b.className = "file"; b.textContent = "保存 " + shown;
-  const reset = () => { if (b.isConnected) { b.disabled = false; b.textContent = "保存 " + shown; } };
-  b.onclick = safe(async () => {
-    b.disabled = true; b.textContent = "正在做安全检查 " + shown + "…";
-    let check;
-    try { check = await api(attachmentUrl(m, name) + "&check=1"); }
-    catch (e) {
-      if (e.data && e.data.blocked) { b.replaceWith(blockedChip(shown, e.message)); return; }
-      reset(); throw e;
-    }
-    reset();
-    if (st.current !== ctx || !confirm(`${shown}\n\n${check.caution}\n\n保存到“下载”文件夹？`)) return;
-    b.disabled = true; b.textContent = "保存中 " + shown + "…";
-    try {
-      const r = await post("/api/attachment/save", { mailbox: m.mailbox, email_id: m.email_id, name });
-      const done = document.createElement("span"); done.className = "note";
-      done.textContent = `已保存到“下载”文件夹：${r.file}`; done.title = r.path;
-      b.replaceWith(done);
-    } catch (e) {
-      if (e.data && e.data.blocked) { b.replaceWith(blockedChip(shown, e.message)); return; }
-      reset(); throw e;
-    }
-  });
-  return b;
-}
-
 async function openMessage(id, rowEl, mailbox) {
   document.querySelectorAll(".row.on").forEach(r => r.classList.remove("on"));
   if (rowEl) { rowEl.classList.add("on"); rowEl.classList.remove("unread"); }  // opening reads the whole conversation
@@ -1942,17 +2025,14 @@ function fmtDay(s) {
 function fillCard(ctx, card) {
   const m = card.msg;
   field(card, "who").textContent = m.own ? "我方" : senderName(m.sender);
-  field(card, "when").textContent = fmtDate(m.date) + (m.attachments.length ? ` · 附件 ${m.attachments.length}` : "");
+  const nFiles = m.whole ? m.files.length : m.attachments.length;  // pictures shown in the HTML are not files
+  field(card, "when").textContent = fmtDate(m.date) + (nFiles ? ` · 附件 ${nFiles}` : "");
   field(card, "preview").textContent = m.stub ? (m.preview || "（点开载入这封邮件）") : previewText(m);
-  field(card, "from").textContent = m.sender || "";
-  field(card, "to").textContent = (m.recipients || []).join(", ");
-  const one = field(card, "replyOne"), all = field(card, "replyAll");
-  if (m.own) { one.textContent = "跟进这封"; one.title = "接着我方这封写：收件人是它的收件人"; all.hidden = true; }
-  else all.hidden = !replyRecipients(ctx, m, true).cc.length;  // nobody else on it: 回复 says it all
+  fillHeader(ctx, card);  // mailview.js: who, To/Cc/Bcc, date, 回复/全部回复/转发, details
   fillPerson(ctx, card);
   const body = field(card, "body");
   if (m.stub) { body.className = "note"; body.textContent = "点开后载入这封邮件…"; return; }
-  body.className = "body"; body.textContent = m.body || "";
+  renderMailBody(ctx, card);  // mailview.js: the HTML as the sender made it, or the text
   if (renderTranslation(card, m.translation, m.own)) ctx.cards.set(m.message_id, card);
 }
 
@@ -2033,6 +2113,7 @@ function buildCard(ctx, m) {
   if (m.unread) card.classList.add("unread");
   field(card, "replyOne").onclick = ev => { ev.preventDefault(); setTarget(ctx, m, false); };
   field(card, "replyAll").onclick = ev => { ev.preventDefault(); setTarget(ctx, m, true); };
+  field(card, "forward").onclick = ev => { ev.preventDefault(); safe(openForward)(ctx, m); };
   card.addEventListener("toggle", () => {
     if (!card.open) return;
     if (m.stub) loadStub(ctx, card); else renderAttachments(ctx, m, field(card, "atts"));
@@ -2124,10 +2205,15 @@ const findMsg = (ctx, mailbox, id) => (ctx.msgs || []).find(m => m.mailbox === m
 const targetKey = ctx => ctx.email_id ? `${ctx.mailbox}\n${ctx.email_id}` : "";
 const normRcpt = s => [...new Set((s || "").toLowerCase().split(/[\s,;]+/).filter(Boolean))].sort().join(", ");
 
-// 回复: to its sender. 回复全部: its other recipients (To and Cc) go to Cc. Our own mail: to everyone it went to.
+// 回复: to its sender. 回复全部: its other recipients (To and Cc) go to Cc. Our own mail: 回复 to everyone it went
+// to; 回复全部 keeps its To and Cc apart when the mail was read whole (m.to / m.cc).
 function replyRecipients(ctx, m, all) {
   const uniq = list => [...new Set(list.filter(a => a && a !== ctx.me))];
   const rec = (m.recipients || []).map(addrOf);
+  if (m.own && all && m.whole) {
+    const to = uniq((m.to || []).map(addrOf));
+    return { to: to.length ? to : uniq(rec), cc: uniq((m.cc || []).map(addrOf)).filter(a => !to.includes(a)) };
+  }
   if (m.own) return { to: uniq(rec), cc: [] };
   const from = addrOf(m.sender);
   return { to: uniq([from]), cc: all ? uniq(rec).filter(a => a !== from) : [] };
@@ -2136,6 +2222,7 @@ function replyRecipients(ctx, m, all) {
 // auto: the default the conversation opens with; it never overwrites recipients typed by hand.
 function setTarget(ctx, m, all, auto) {
   const v = ctx.view;
+  if (!auto && ctx.forwarding && !closeForward(ctx)) return;  // mailview.js: a reply takes the place of a forward
   ctx.email_id = m.email_id; ctx.mailbox = m.mailbox; ctx.message_id = m.message_id;
   if (!auto) { ctx.targetPinned = true; ctx.savedTarget = false; ctx.token = null; }
   if (!auto || !ctx.rcptEdited) {
@@ -3458,7 +3545,9 @@ $("#petDemo").onclick = safe(async () => {
 // ---------------------------------------------------------------- KOL 总表: link a colleague's own sheet
 const SHEET_FIELD_HINT = { email: "必须", name: "新 KOL 加行时填", channel: "邮件里显示的频道链接；只填空格子", last_contact: "写日期时间",
   owner: "轮到我方 / 对方，沿用表里原有的叫法；格子里写的是别的字（比如人名）就不改", summary: "一句话进展；只改空格子和程序写过的格子",
-  chat: "Telegram / Discord 账号，写成 tg:数字(名字)、dc:数字(名字)；不带邮箱的私信靠它找到那一行；格子里是你自己写的字就不改" };
+  chat: "Telegram / Discord 账号，写成 tg:数字(名字)、dc:数字(名字)；不带邮箱的私信靠它找到那一行；格子里是你自己写的字就不改",
+  stage: "可选，只读：谈到哪一步（洽谈中、已谈成、已婉拒等），待办提醒用；程序从不改这一列",
+  terms: "可选，只读：谈定的报价和条件，待办提醒用；程序从不改这一列" };
 function sheetNote(text, err) { const n = $("#sheetNote"); n.className = err ? "note err" : "note"; n.textContent = text || ""; }
 function sheetBusy(on) { for (const id of ["sheetPick", "sheetRead", "sheetNew", "sheetSave", "sheetCheck", "sheetUnlink"]) $("#" + id).disabled = on; }
 function showSheetState(info) {
@@ -3841,5 +3930,6 @@ $("#fbSend").onclick = safe(async () => {
 </script>
 <script src="/static/tgsetup.js"></script>
 <script src="/static/chats.js"></script>
+<script src="/static/todo.js"></script>
 </body>
 </html>

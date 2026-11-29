@@ -5,6 +5,7 @@ import ctypes
 import json
 import struct
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app  # noqa: E402
 import petfeed  # noqa: E402
-from pet import brain, place, sprites  # noqa: E402
+from pet import brain, frames, place, sprites  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 PET_DIR = Path(__file__).resolve().parents[1] / "pet" / "whale-girl"
@@ -555,11 +556,12 @@ def test_every_outfit_has_every_state_at_60_frames_a_second_inside_her_pictures(
     assert set(TOUCH_STATES) <= set(s.states) if folder == PET_DIR else "show" in s.states
     assert s.get("idle").durations[0] == pytest.approx(1000 / 60) and s.touchable
     assert s.density == 2 and s.cell == sprites.load(PET_DIR).cell  # sharp on a Retina screen; one window size
-    cw, ch = s.cell
-    pw, ph = cw // s.part_scale, ch // s.part_scale
-    assert ch % s.part_scale == 0  # no half rows in the part maps
+    assert s.cell[1] % s.part_scale == 0  # no half rows in the part maps
     for name, st in s.states.items():
         assert st.loop_ms > 0 and st.durations[0] <= 34, name  # never below 30 frames a second
+        cw, ch = s.cell_of(st)  # a move with room round the cell: its frames are that much bigger
+        pw, ph = cw // s.part_scale, ch // s.part_scale
+        assert cw % s.part_scale == 0 and ch % s.part_scale == 0, name
         layers = [(st.layer, [st.base_frame(i) for i in range(st.frames)])]
         if st.overlay:
             layers.append((st.overlay, [st.over_frame(i) for i in range(st.frames)]))
@@ -573,10 +575,13 @@ def test_every_outfit_has_every_state_at_60_frames_a_second_inside_her_pictures(
         if st.overlay:
             x0, y0, x1, y1 = st.overlay.box
             assert 0 <= x0 < x1 <= cw and 0 <= y0 < y1 <= ch, name
+        for band in (*st.layer.bands, *(st.overlay.bands if st.overlay else ())):
+            assert png_size(band)[1] <= 5 * ch, band.name  # small enough for Tk to decode quickly
     pictures = list(folder.glob("*.png"))
-    for p in pictures:
+    tallest = max(s.cell_of(st)[1] for st in s.states.values())
+    for p in pictures:  # every picture, those no state uses too
         w, h = png_size(p)
-        assert h <= 5 * ch, p.name  # small enough for Tk to decode quickly
+        assert h <= 5 * tallest and w * h <= 5 * s.cell[0] * s.cell[1] * 4, p.name  # quick for Tk to decode
     assert sum(p.stat().st_size for p in pictures) < 64 * 1024 * 1024  # the release carries every outfit
 
 
@@ -725,9 +730,17 @@ def stub_window(win, size=None):
     s = sprites.load(PET_DIR)
     w = win.PetWindow.__new__(win.PetWindow)
     w.sprites, w.size, w.mix, w.scale, w.own_dpi = s, size or s.size, None, 1.0, lambda: 1.0
-    w.strips = win.Cache(lambda path: win.Strip(path, s.cell, w.size), budget=win.STRIP_BUDGET)
+    w.strips = frames.Loader(w.make_strips(w.size), [], 64, start=False)  # made by hand: strips.now()
     w.part_maps = win.Cache(win.PartMap, budget=16 << 20)
+    w.stats = frames.FrameStats()
     return w
+
+
+def made(w, st, step: int):
+    """The pictures of a state's step decoded, as the decoding thread would have by then."""
+    for key in frames.keys_of(st, w.sprites.cell, step):
+        if key is not None:
+            w.strips.now(key)
 
 
 def pixel(bits, width: int, x: int, y: int) -> int:
@@ -758,13 +771,18 @@ def test_the_letter_is_blended_over_her_turn(gdiplus):
     cw, ch = w.sprites.size  # the window's pixels: the pictures are shown at half their size
     st = w.sprites.get("idle")
     try:
+        with pytest.raises(OSError):  # nothing decoded yet: the window keeps its last frame, it never waits
+            w.picture(st, 0)
+        made(w, st, 0)
         dc, x, y = w.picture(st, 0)
         assert (dc, x, y) == (w.mix.dc, 0, 0)
-        base = w.strips.get(st.layer.at(0, w.sprites.cell)[0])
-        over = w.strips.get(st.overlay.at(0, w.sprites.cell)[0])
-        assert pixel(w.mix.bits, cw, 191, 220) == pixel(over.bits, cw, 191, 220) != 0  # the letter, on top
+        base_key, over_key = frames.keys_of(st, w.sprites.cell, 0)
+        base, over = w.strips.get(base_key), w.strips.get(over_key)
+        assert over.w < cw // 4 and over.x0 <= 191 < over.x0 + over.w  # the letter's columns only
+        assert pixel(w.mix.bits, cw, 191, 220) == pixel(over.bits, over.w, 191 - over.x0, 220) != 0  # on top
         assert pixel(w.mix.bits, cw, 110, 115) == pixel(base.bits, cw, 110, 115) != 0  # her hat, from the clip
         assert pixel(w.mix.bits, cw, 3, 3) == 0  # still see-through
+        made(w, w.sprites.get("pat"), 7)
         assert w.picture(w.sprites.get("pat"), 7)[1:] == (0, 2 * ch)  # her own frames: straight from the band
     finally:
         w.strips.close()
@@ -796,13 +814,26 @@ def test_a_picture_that_cannot_be_read_is_said_once_and_not_retried_every_frame(
         calls.append(path)
         raise OSError("locked")
 
-    cache = win.Cache(broken, budget=1)
+    cache = win.Cache(broken, budget=1)  # the part maps
     for _ in range(3):
         with pytest.raises(OSError):
             cache.get(PET_DIR / "pat.0.png")
     assert len(calls) == 1 and capsys.readouterr().out.count("pat.0.png") == 1
+    key = (PET_DIR / "pat.0.png", None)
+    loader = frames.Loader(lambda k: broken(k[0]), [], 4)  # the pictures, on the decoding thread
+    try:
+        for _ in range(3):
+            loader.want([key])
+            for _ in range(200):
+                if key in loader.failed:
+                    break
+                time.sleep(0.01)
+        assert len(calls) == 2 and loader.get(key) is None  # once, then not again for RETRY_AFTER
+        assert capsys.readouterr().out.count("pat.0.png") == 1
+    finally:
+        loader.close()
     w = stub_window(win)
-    w.strips, w.part_maps = cache, cache
+    w.part_maps = cache
     w.shown_state, w.frame, w.started, w.shown_key, w.hidden_for_fullscreen = "idle", 7, 0.0, ("idle", None), False
     w.brain = brain.Brain(lambda s: 1000, "b")
     w.render(force=True)  # nothing to show yet: the window keeps its last frame, no exception
@@ -836,6 +867,7 @@ def test_a_codex_pet_s_beat_keeps_up_with_its_shortest_frame(tmp_path):
     w.sprites = sprites.load(tmp_path)
     w.brain = brain.Brain(lambda s: 1000, "b")
     w.shown_state, w.frame, w.started, w.shown_key, w.hidden_for_fullscreen = "", 0, 0.0, None, False
+    w.strips, w.stats = None, frames.FrameStats()
     w.picture = lambda st, step: (_ for _ in ()).throw(OSError("not drawn here"))
     w.render()
     assert w.tick_hz == pytest.approx(2000 / 110)  # idle's shortest frame, not its first (280 ms)
@@ -911,6 +943,33 @@ def test_a_mac_strip_keeps_her_alpha_row_for_row_and_cuts_whole_cells():
         strip.close()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the Mac drawing code")
+def test_a_mac_strip_of_props_keeps_their_columns_and_an_alpha_a_point():
+    from pet import macdraw
+    s = sprites.load(PET_DIR)
+    cw, ch = s.cell
+    st = s.get("idle")
+    _, over_key = frames.keys_of(st, s.cell, 0)
+    full = macdraw.Strip(over_key[0], s.cell, density=s.density)
+    props = macdraw.Strip(over_key[0], s.cell, over_key[1], s.density, keep=True)
+    try:
+        x0, _, x1, _ = st.overlay.box
+        assert props.x0 <= x0 and props.x0 + props.size[0] >= x1 and props.size[0] < cw // 4
+        assert props.x0 % s.density == 0 and props.size[0] % s.density == 0  # on whole points
+        assert full.alpha_size == (cw // s.density, 5 * ch // s.density)  # a byte a point
+        letter = [(x, y) for x in range(x0, x1, 2) for y in range(st.overlay.box[1], st.overlay.box[3], 2)
+                  if full.alpha(x, y) > 200]
+        assert letter and all(props.alpha(x, y) > 200 for x, y in letter)  # the letter, where it was
+        assert props.alpha(props.x0 - 2, letter[0][1]) == 0  # left of the columns kept: nothing
+        cg = macdraw.rt().cg
+        img = props.frame(0, ch)  # the cell it belongs to, as Layer.at says
+        assert (cg.CGImageGetWidth(img), cg.CGImageGetHeight(img)) == (props.size[0], ch)
+        assert props.locked  # a resident picture: locked in memory
+    finally:
+        full.close()
+        props.close()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the Mac window code")
 def test_on_a_mac_tk_s_own_picture_is_hidden_and_the_layers_show_her():
     import tkinter as tk
@@ -962,11 +1021,14 @@ def test_on_a_mac_the_window_takes_clicks_only_where_she_is():
     p = mac.PetApp.__new__(mac.PetApp)
     p.sprites, p.pos, p.press, p.frame, p.shown_strips, p.scale = s, (100, 200), None, -1, (), 1.0
     calls, pointer, held = [], [(0, 0)], [True]
-    p.layers = type("Layers", (), {"show": lambda self, base, over: None, "button_down": lambda self: held[0],
+    p.layers = type("Layers", (), {"show": lambda self, base, over, span=(0.0, 1.0): None,
+                                   "button_down": lambda self: held[0],
                                    "click_through": lambda self, ignore: calls.append(ignore)})()
     p.root = type("Root", (), {"winfo_pointerxy": lambda self: pointer[0]})()
-    p.strips = mac.Pictures(64 << 20, load=lambda path: macdraw.Strip(path, s.cell),
-                            weight=lambda strip: strip.nbytes, drop=lambda strip: strip.close())
+    p.strips = frames.Loader(lambda key: macdraw.Strip(key[0], s.cell, key[1], s.density), [], 8, start=False)
+    p.stats, p.shown_key = frames.FrameStats(), ("idle", None)
+    for key in frames.keys_of(s.get("idle"), s.cell, 0):
+        p.strips.now(key)
     p.show_on_layers(s.get("idle"), 0)
     assert p.frame == 0 and len(p.shown_strips) == 2  # her turn and the letter in her hand
     for where in ((110, 115), (3, 3), (191, 220), (-50, -50)):  # her hat, the air, the letter, off the window

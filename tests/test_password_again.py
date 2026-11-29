@@ -171,8 +171,10 @@ def test_the_log_lines_stay_readable_in_a_report():
 class Session:
     def __init__(self, delay=0.0):
         self.delay = delay
+        self.called = asyncio.Event()
 
     async def call_tool(self, tool, args):
+        self.called.set()
         await asyncio.sleep(self.delay)
         import types
         return types.SimpleNamespace(content=[types.SimpleNamespace(text='{"ok": true}')], isError=False,
@@ -186,7 +188,9 @@ def test_a_replaced_session_s_late_timeout_never_sticks_in_the_status_bar():
         bridge.session = old
         bridge.ready.set()
         call = asyncio.create_task(bridge.call("list_emails_metadata", timeout=0.05))
-        await asyncio.sleep(0.01)
+        # Not a guessed sleep: Python 3.11's clock on Windows ticks every 15.6 ms, so a 10 ms sleep could end
+        # before the call took the old session, and the call then went to the new one.
+        await asyncio.wait_for(old.called.wait(), 5)
         bridge.session = new  # a new password reconnected everything meanwhile
         with pytest.raises(app.MailError, match="没有响应"):
             await call

@@ -14,7 +14,9 @@
 # Options of the patterns check:
 #   negation_ok: true  a sentence that refuses (vocab negation or refusal, after the comfort phrases such as "no
 #                      worries" are taken out) is a refusal, not an offer, and passes
-#   exempt       a sentence matching this passes (e.g. a banner pointed to in the brief)
+#   exempt       a sentence matching this passes (e.g. a banner pointed to in the brief); reasking_received
+#                takes it too. Written as ^(?!.*(?:A)).*(?:B) it reads: passes with a B in it, unless an A is there
+#                as well. (?-i:GU) inside it is matched with capitals only.
 #   near         the sentence must also match this
 #   kol_mentions the rule only applies when the KOL's own words match this
 #   unless_owner the rule is off when the owner's notes match this (the owner said it themselves)
@@ -31,7 +33,7 @@
 # one is written twice ('').
 
 version: 2
-updated: 2026-10-29
+updated: 2026-11-29
 max_revisions: 2
 
 # Shared vocabularies.
@@ -85,8 +87,9 @@ rules:
     check: patterns
     fix: >-
       Do not offer or mention bank transfer, wire transfer, bank cards or bank accounts, and do not use the word
-      "bank" at all. All payments go through the LootBar Task Center; the balance can be withdrawn via Payoneer or
-      Airwallex.
+      "bank" at all. A fixed fee is paid through GearUP Affiliate after publication, the same way for every
+      creator, and they link their own withdrawal method in that account. (Commission is not paid that way: it
+      stays in the LootBar affiliate balance.)
     patterns:
       - '\bbank|\bwire\b|\biban\b|\bswift\b|\bpix\b|\bсбп\b|to your (debit |credit )?card|\b(visa|mastercard) card|банк|на карту|\bсбер|тинькофф|bancari[ao]|bancári[ao]|transferencia bancaria|virement( bancaire)?|überweisung|bankkonto|銀行|振込|은행|계좌|银行|银行卡'
 
@@ -96,18 +99,19 @@ rules:
     action: revise
     check: paypal_unasked
     fix: >-
-      Remove PayPal: the KOL did not ask about it. Payment goes through the Task Center, with withdrawal via
-      Payoneer or Airwallex.
+      Remove PayPal: the KOL did not ask about it. A fixed fee is paid through GearUP Affiliate after publication
+      (commission is not: it stays in the LootBar affiliate balance).
 
   - id: no-asking-payment-method
     title_zh: 不问对方想用什么方式收款，付款方式按 SOP 由我们说明
     source: 主人的纠正；团队 SOP
     action: revise
     check: patterns
+    # Telling the KOL where to link a withdrawal method in GearUP Affiliate is an instruction, not a question.
+    exempt: '^(?!.*(?:\bhow (?:would|do|should|can|could|will) (?:you|we)\b|\b(?:which|what)\b[^.\n]{0,80}[?？]|what(?:''s| is) your preferred|best way to pay|\bdo you have\b|would you rather|\bis there\b[^.\n]{0,60}[?？]|\b(?:let (?:me|us) know|tell (?:me|us))\s+(?:your|which|what|how)\b|\b(?:i|we)(?:''ll| will| can| should)\b[^.?\n]{0,20}\b(?:link|add|connect|bind|set)\b|(?:как|каким способом) вам|какой способ|напишите|подскажите|¿\s*(?:cómo|qué|cuál)|\b(?:dime|dinos)\b|como (?:você )?prefere|\bqual\b|どちら|いかが|お知らせ|こちらで登録|어떤|什么|什麼|哪|怎么|怎麼|告诉|告訴)).*(?:gear ?up|(?-i:(?<![A-Za-zÀ-ɏ])GU(?![A-Za-zÀ-ɏ]))|(?-i:(?<![A-Za-z])Withdrawal(?![A-Za-z]))|\b(?:link|bind|connect|add|set|set up|choose|select|pick)\b[^.?\n]{0,25}\b(?:method|option|account)\b|привя[жз]|vincul|agrega|绑|綁|设置|設置|設定|添加|新增|登録|紐付|연결)'
     fix: >-
-      Do not ask the KOL how they would like to be paid. State the process instead: after publication they submit
-      the content link in the LootBar Task Center and the money goes to their LootBar balance, withdrawable via
-      Payoneer or Airwallex.
+      Do not ask the KOL how they would like to be paid. State the process instead: a fixed fee is paid after
+      publication through GearUP Affiliate (commission is not: it stays in the LootBar affiliate balance).
     patterns:
       - '\b(how|which way|what way)\b[^.?\n]{0,15}\b(would|do|will)\b[^.?\n]{0,10}\byou\b[^.?\n]{0,20}\b(like|prefer|want)\b[^.?\n]{0,10}\bto (get|be|receive)\b[^.?\n]{0,20}\b(paid|payment|payout|money|funds)'
       - '\bhow do you (usually |normally )?(receive|get|take) (payments?|paid|money)|\bbest way to pay you\b|\bhow (should|can|could) we pay you\b'
@@ -166,25 +170,27 @@ rules:
       Shop link), so they should check the spelling before saving.
 
   - id: no-uid-for-link
-    title_zh: 配链接这一步不找达人要 UID，只有 Task Center 付款或佣金有疑问时才要
-    source: 谈判手册第一节落地第 4 条；团队 SOP
+    title_zh: 不为了替达人配链接找他要 UID；发回链接时一并要 UID 或注册邮箱可以
+    source: 谈判手册第一节落地第 3、4 条；团队 SOP
     action: revise
     check: patterns
-    exempt: 'task center|payout|payment|paid|commission|order|ban|trouble|problem|issue|support|viewers?|their lootbar|выплат|оплат|комисси|заказ|бан|pago|comisión|pagamento|comissão|pedido|支払|정산|付款|佣金|订单|封号'
+    # Also passes: the UID asked for together with the finished link, or with the registered e-mail as the other
+    # choice; and a sentence about the GearUP Affiliate account, whose ID is not the LootBar UID.
+    exempt: '^(?!.*(?:\b(?:i''ll|i will|we''ll|we will|let me)\b[^.?\n]{0,40}\blinks?\b|\bso (?:that )?(?:i|we) can\b[^.?\n]{0,40}\b(?:links?|connect|configure|create|generate|set\b[^.?\n]{0,12}\bup)\b|\blinks?\b[^.?\n]{0,25}\b(?:can|will|to) be (?:configured|set up|created|generated|prepared|issued)\b|\b(?:configur|set up|creat|generat|prepar)\w*[^.?\n]{0,30}\bon our (?:side|end)\b|\blinks?\b[^.?\n]{0,30}\bfor you\b|\bfor you\b[^.?\n]{0,30}\blinks?\b|\blink is generated\b|\bfor (?:the|your) link\b|(?:мы|я)\s+(?:настро|созда|сдела|подготов|сгенерир)\w*|для ссылки|リンクの(?:発行|作成|設定)|링크 ?(?:생성|발급|설정)|(?:生成|配置|制作|製作)[^。\n]{0,6}(?:链接|連結|鏈接))).*(?:gear ?up|(?-i:(?<![A-Za-zÀ-ɏ])GU(?![A-Za-zÀ-ɏ]))|task center|payout|payment|paid|commission|order|ban|trouble|problem|issue|support|viewers?|their lootbar|выплат|оплат|комисси|заказ|бан|pago|comisión|pagamento|comissão|pedido|支払|정산|付款|佣金|订单|封号|\b(?:links?|url)\b[^.?\n]{0,60}\b(?:with|and|plus|as well as|include|com|con|avec|et|e|y)\b[^.?\n]{0,20}(?<![a-z])(?:uid|user id|lootbar id)(?![a-z])|(?<![a-z])(?:uid|user id|lootbar id)(?![a-z])[^.?\n]{0,25}\b(?:with|and|plus|as well as|com|con|when)\b(?:(?!\b(?:i''ll|we''ll|will|can)\b)[^.?\n]){0,30}\b(?:links?|url)\b|\b(?:together|along) with\b[^.?\n]{0,20}(?<![a-z])(?:uid|user id|lootbar id)(?![a-z])|\balso\b[^.?\n]{0,30}(?<![a-z])(?:uid|user id|lootbar id)(?![a-z])|\b(?:send|share|forward|reply with)\b[^.?\n]{0,12}\b(?:it|them)\b[^.?\n]{0,25}\b(?:with|and|plus)\b[^.?\n]{0,20}(?<![a-z])(?:uid|user id|lootbar id)(?![a-z])|вместе со?\b[^.?\n]{0,25}uid|ссылк\w*[^.?\n]{0,30}\b(?:и|со?)\b[^.?\n]{0,25}uid|uid[^.?\n]{0,12}\b(?:и|со?)\b[^.?\n]{0,12}ссылк|\bе[её]\b[^.?\n]{0,12}\bи\b[^.?\n]{0,20}uid|junto co[nm]\b[^.?\n]{0,12}uid|enlace[^.?\n]{0,12}\b(?:con|y|más)\b[^.?\n]{0,12}uid|uid[^.?\n]{0,20}\b(?:con|y)\b[^.?\n]{0,8}enlace|uid[^.?\n]{0,25}\bjunto co[nm]\b[^.?\n]{0,12}(?:link|enlace)|env[ií]a\w*lo con\b[^.?\n]{0,12}uid|lien (?:avec|et)[^.?\n]{0,20}uid|リンクと(?:一緒に|あわせて|併せて|共に|ともに)[^。\n]{0,25}uid|링크(?:와|랑)? ?(?:함께|같이)[^.\n]{0,20}uid|uid ?(?:와|과|랑)? ?(?:함께|같이)|uid[^.\n]{0,25}링크도|(?:链接|連結|鏈接)[^。\n]{0,6}(?:和|连同|連同|跟|及|与|與|一起)[^。\n]{0,12}uid|(?<![a-z])(?:uid|user id|lootbar id)(?![a-z])[^.?。\n]{0,40}(?:e-?mail|correo|почт|メール|邮箱|信箱|이메일))'
     fix: >-
-      Do not ask for the KOL's LootBar UID to set up their link: they create the link themselves and send it back.
-      The UID is only needed for a Task Center payout or a question about commission.
+      Do not ask for the KOL's LootBar UID in order to set up their link: they create the link themselves. Asking
+      them to send the finished link back together with their LootBar UID or registered e-mail is right and stays.
     patterns:
       - '\b(send|share|provide|tell|give)\b[^.?\n]{0,40}\b(uid|user id|lootbar id)\b|\b(uid|user id)\b[^.?\n]{0,20}\?|(пришлите|отправьте|скиньте|укажите)[^.?\n]{0,30}\b(uid|айди)|(envía|manda|compárteme)[^.?\n]{0,30}\buid\b|\buid\b[^。\n]{0,10}(を教えて|をお送り|알려|보내)'
 
   - id: task-center-not-for-joining
-    title_zh: Task Center 是发布后领钱的地方，不是加入流量联盟的入口
-    source: 谈判手册第一节落地第 5 条
+    title_zh: 不让达人去 Task Center 加入流量联盟；固定费也不走 Task Center，走 GearUP Affiliate
+    source: 谈判手册第一节落地第 5 条、第六节
     action: revise
     check: patterns
     fix: >-
-      The Task Center is where the KOL collects payment after publishing. Joining the affiliate program happens at
-      https://lootbar.com/affiliate/guide. Do not tell them to join through the Task Center.
+      Joining the affiliate program happens at https://lootbar.com/affiliate/guide, not in the Task Center. Fees are
+      paid through GearUP Affiliate after publication, so do not send the KOL to the Task Center for payment either.
     patterns:
       - '\b(join|sign up|signup|register|enrol+)\b[^.\n]{0,50}\btask center\b'
       - '\btask center\b[^.\n]{0,30}\bto (join|sign up|register)\b'
@@ -290,8 +296,8 @@ rules:
     skip_with_outgoing_attachments: true
     fix: >-
       Nothing is attached to this reply. Do not write "attached", "see attachment" or similar. Send documents as
-      links; where no link exists, write a placeholder such as 【此处附 Task Center 打款教程】 and list it in
-      needs_approval_zh.
+      links; where no link exists, write a placeholder such as 【此处附 brief 链接】 and list it in
+      needs_approval_zh. The GearUP Affiliate sign-up steps are not a document: write them out in the reply.
     patterns:
       - '\b(attached|attachments?|enclosed|i''ve attached|i have attached)\b'
       - 'во вложении|прикрепляю|прикрепил|прилагаю|\bte adjunto\b|\badjunto (el|la|los|las)\b|adjuntamos|em anexo|segue (em )?anexo|ci-joint|pièce jointe|im anhang|angehängt|添付(いた|します|しました|の)|첨부(합니다|했습니다|드립니다|파일)|见附件|附件'
@@ -339,13 +345,17 @@ rules:
       - 'никогда не (забан|заблокир)|гарантир\w*[^.\n]{0,30}(не будет бан|без бан|не забан)|nunca (serás|será|te) (baneado|banead)|nunca (será|vai ser) banid|絶対に(BAN|バン)され|절대 (밴|정지)|绝对不会封号|保证不封号'
 
   - id: withdrawal-fees-truthful
-    title_zh: 提现手续费由达人自己承担，不说免手续费
+    title_zh: 联盟余额提现手续费由达人自己承担，不说免手续费；GearUP Affiliate 提现免费可以说
     source: 谈判手册第六节；团队 SOP
     action: revise
     check: patterns
     near: '\b(withdraw\w*|payouts?|cash(ing)? out)\b|вывод|retir|saque|retrait|auszahl|出金|출금|提现'
+    # A sentence about GearUP Affiliate passes: withdrawing a fee paid there is free.
+    exempt: '^(?!.*(?:lootbar|\bboth\b|everywhere|either way|\bas well\b|\bincluded\b|igual que|también|тоже|также)).*(?:gear ?up|(?-i:(?<![A-Za-zÀ-ɏ])GU(?![A-Za-zÀ-ɏ])))'
     fix: >-
-      Withdrawal fees from the LootBar balance are paid by the KOL. Do not say payment or withdrawal is free of fees.
+      Withdrawing a fee paid through GearUP Affiliate is free: the reply may say so, in a sentence that names GearUP
+      Affiliate. Withdrawal fees from the LootBar affiliate balance (commission) are paid by the KOL: do not say that
+      withdrawal is free of fees.
     patterns:
       - '\b(free of|without|no|zero) (any )?(fees?|charges?|commission)\b|\bfee[- ]free\b|\b(completely|totally|100%) free\b'
       - 'без\s+комисси|sin comisi|sem taxa|sans frais|gebührenfrei|ohne gebühr|手数料(無料|なし)|수수료 없|免手续费|无手续费|零手续费'
@@ -389,12 +399,15 @@ rules:
     source: 谈判手册第十一节；主人的纠正
     action: revise
     check: reasking_received
+    # The screenshot of the KOL's GearUP Affiliate account ID is not audience data: asking for it passes.
+    exempt: '^(?!.*(?:analytics|demographic|audience|statistic|\bstats\b|insights|\bviews?\b|by country|countries|geograph|\bstudio\b|dashboard|\bchannel|статистик|аудитори|просмотр|стран|канал|estadísticas|audiencia|países|\bcanal\b|オーディエンス|視聴者|アナリティクス|チャンネル|データ|시청자|통계|채널|受众|受眾|观众|觀眾|后台|後台|数据|數據|频道|頻道)).*(?:gear ?up|(?-i:(?<![A-Za-zÀ-ɏ])GU(?![A-Za-zÀ-ɏ]))|(?-i:(?<![A-Za-z])ID(?![A-Za-z]))|\b(?:account|profile|user) id\b|계정\s?아이디)'
     patterns:
       - '\b(send|share|provide|forward|attach|need|could you|can you|would you)\b[^.?\n]{0,60}\b(screenshots?|analytics|demographics?|audience (data|distribution|breakdown|geograph\w*|stats)|statistics|stats|insights)\b'
       - 'скриншот|статистик\w*\s+(канала|аудитории)|географи\w+\s+аудитори|captura de pantalla|estadísticas|capture d''écran|スクリーンショット|스크린샷|截图'
     fix: >-
       The KOL already sent screenshots or data in this conversation. Do not ask for them again; use what they sent.
-      If something they sent could not be read, leave the request out (the owner is told separately).
+      If something they sent could not be read, leave the request out (the owner is told separately). The screenshot
+      of their GearUP Affiliate account ID is a different thing: a request for it stays.
 
   - id: owner-wording-kept
     title_zh: 主人给的卖点和说法照原话写进去，不删不弱化

@@ -71,6 +71,10 @@ DEFAULTS = {
         "repo": "",                  # owner/name on GitHub
         "enabled": True,
     },
+    "todo": {
+        "command": [],               # a to-do tool of your own, as a command line: ["python", "C:\\...\\tool.py"].
+                                     # Empty = no 待办 anywhere (see the 待办 section of app.py for what it is asked)
+    },
 }
 
 

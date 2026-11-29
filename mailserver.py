@@ -26,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextvars
+import mimetypes
 import os
 import re
 import sys
@@ -149,6 +151,10 @@ def patch() -> bool:
         patch_search(classic)
     except Exception as e:  # noqa: BLE001  sending must work without it (searching by sender then fails on Alibaba)
         print(f"kol-mail: header search fallback not added: {e!r}", file=sys.stderr)
+    try:
+        patch_whole_mail(classic)
+    except Exception as e:  # noqa: BLE001  reading must work without it (the reader then shows the text only)
+        print(f"kol-mail: whole-mail reading not added: {e!r}", file=sys.stderr)
     return True
 
 
@@ -478,6 +484,271 @@ def add_folder_tools():
         return {"mailbox": mailbox, "status": status}
 
     FOLDER_TOOLS.extend([kolmail_rename_mailbox, kolmail_delete_mailbox])
+
+
+# ---------------------------------------------------------------- reading a mail whole
+# get_emails_content gives the text, From, To+Cc in one list and the attachment NAMES, and download_attachment fetches
+# the first file of a name: of three pictures called image.png only the first could ever be shown. The reader needs
+# more, so kolmail_get_email reads the same mail (same IMAP fetch, same sender allowlist) and adds "kolmail":
+#   to, cc, bcc, reply_to   the address fields one by one
+#   html                    the HTML body as the sender wrote it (KOL Mail sanitizes it before the page sees it)
+#   parts                   every file of the mail in order, {index, name, type, size, cid, disposition}
+#   details                 where it came from: mailed-by, signed-by, TLS on the last hop, SPF/DKIM/DMARC
+# A file is then downloaded by its index with the attachment name "kolmail-part:<index>:<name>" through the
+# server's own download_attachment (patched _find_attachment_part), so its checks and limits stay as they are.
+PART_NAME = re.compile(r"\Akolmail-part:([0-9]{1,4}):(.*)\Z", re.S)
+BODY_TYPES = ("text/plain", "text/html")
+HTML_MAX = 500_000  # characters; a bigger HTML body is left out and the reader shows the text
+READ_TIMEOUT = 120
+WANT_EXTRAS: contextvars.ContextVar[bool] = contextvars.ContextVar("kolmail_extras", default=False)
+CAPTURE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("kolmail_capture", default=None)
+ALL_PARTS = "kolmail-all-parts"
+SAVE_MAX_PARTS = 60
+WHOLE_TOOLS: list = []
+
+
+def mail_parts(client, message: Message) -> list[Message]:
+    """Every file of a mail, in order: mcp-email-server's attachment roots, and the leaves that are neither the text
+    nor the HTML (a picture without a file name that the HTML shows by its Content-ID). The index into this list
+    names one file, whatever it is called."""
+    out = []
+    for part, is_attachment in client._iter_content_parts(message):
+        if is_attachment or (part.get_content_type() not in BODY_TYPES and part.get_content_maintype() != "multipart"):
+            out.append(part)
+    return out
+
+
+def part_label(part: Message, index: int) -> str:
+    """The file name a part is shown under: its own, or one made up from its type."""
+    name = part.get_filename()
+    if isinstance(name, str) and name.strip():
+        return name
+    ext = mimetypes.guess_extension(part.get_content_type() or "") or ".bin"
+    return f"part{index + 1}{'.jpg' if ext == '.jpe' else ext}"
+
+
+def _header(message: Message, name: str) -> str:
+    try:
+        return str(message.get(name) or "").strip()
+    except Exception:  # noqa: BLE001  a malformed header says nothing rather than failing the read
+        return ""
+
+
+def _all_headers(message: Message, name: str) -> list[str]:
+    try:
+        return [str(h) for h in message.get_all(name) or []]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _domain(address: str) -> str:
+    m = re.search(r"@([A-Za-z0-9.-]+)", address or "")
+    return m.group(1).lower().rstrip(".") if m else ""
+
+
+def mail_details(message: Message) -> dict:
+    """What a mail program shows behind its "details" button: who handed the mail over and who signed it."""
+    sender_domain = _domain(_header(message, "From"))
+    signed = []
+    for sig in _all_headers(message, "DKIM-Signature"):
+        m = re.search(r"(?:^|;)\s*d\s*=\s*([A-Za-z0-9.-]+)", sig)
+        if m and m.group(1).lower() not in signed:
+            signed.append(m.group(1).lower())
+    # the one that matches the sender's domain first, as Gmail shows it
+    signed.sort(key=lambda d: not (sender_domain and (sender_domain == d or sender_domain.endswith("." + d))))
+    received = _all_headers(message, "Received")
+    tls = None  # unknown unless the hop into our own mail server (the topmost Received) says how it came
+    top = received[0] if received else ""
+    if re.search(r"\bTLS|\bSSL\b|\bversion=TLS", top, re.I):
+        tls = True
+    elif m := re.search(r"\bwith\s+([A-Za-z]+)", top):
+        tls = m.group(1).upper() in ("ESMTPS", "ESMTPSA", "SMTPS", "LMTPS", "UTF8SMTPS", "UTF8SMTPSA")
+    # the envelope sender: Return-Path, or what Alibaba Mail writes into its Received line ("mailfrom:a@b.c")
+    envelope = _header(message, "Return-Path")
+    if not envelope and (m := re.search(r"\b(?:mailfrom|envelope-from)[:=]\s*<?([^\s>;]+@[^\s>;]+)", top, re.I)):
+        envelope = m.group(1)
+    auth = {}
+    for results in _all_headers(message, "Authentication-Results")[:1]:
+        for key in ("spf", "dkim", "dmarc"):
+            m = re.search(rf"\b{key}\s*=\s*([a-z]+)", results, re.I)
+            if m:
+                auth[key] = m.group(1).lower()
+    return {"from": _header(message, "From"), "date": _header(message, "Date"),
+            "subject": _header(message, "Subject"), "message_id": _header(message, "Message-ID"),
+            "mailed_by": _domain(envelope), "signed_by": signed, "tls": tls, "auth": auth}
+
+
+def mail_extras(classic, client, message: Message) -> dict:
+    def addresses(field: str) -> list[str]:
+        try:
+            return [str(a) for a in classic._addresses_for_header(message, field)]
+        except Exception:  # noqa: BLE001
+            return []
+    files = []
+    for i, part in enumerate(mail_parts(client, message)):
+        try:
+            size = len(client._attachment_content(part) or b"")
+        except Exception:  # noqa: BLE001
+            size = 0
+        files.append({"index": i, "name": part_label(part, i), "type": part.get_content_type(), "size": size,
+                      "cid": _header(part, "Content-ID").strip("<> \t"),
+                      "disposition": (part.get_content_disposition() or "").lower()})
+    html = ""
+    for part, is_attachment in client._iter_content_parts(message):
+        if not is_attachment and part.get_content_type() == "text/html":
+            html += client._decode_text_part(part)
+            if len(html) > HTML_MAX:
+                html = ""
+                break
+    return {"to": addresses("To"), "cc": addresses("Cc"), "bcc": addresses("Bcc"), "reply_to": addresses("Reply-To"),
+            "html": html, "parts": files, "details": mail_details(message)}
+
+
+def patch_whole_mail(classic) -> None:
+    """kolmail_get_email, and attachments named by their index (see above)."""
+    from email.parser import BytesParser
+    from email.policy import default
+
+    client_class = classic.EmailClient
+    if getattr(client_class._parse_email_data, "kolmail", False):
+        return
+    parse_original = client_class._parse_email_data
+    find_original = client_class._find_attachment_part
+
+    def parse(self, raw_email, email_id=None, body_offset=0, max_body_length=classic.MAX_BODY_LENGTH, parsed=None):
+        if not WANT_EXTRAS.get():
+            return parse_original(self, raw_email, email_id, body_offset, max_body_length, parsed)
+        parsed = parsed if parsed is not None else BytesParser(policy=default).parsebytes(raw_email)
+        data = parse_original(self, raw_email, email_id, body_offset, max_body_length, parsed)
+        try:
+            data["kolmail"] = mail_extras(classic, self, parsed)
+        except Exception as e:  # noqa: BLE001  the text is still worth showing
+            print(f"kol-mail: whole-mail details failed: {e!r}", file=sys.stderr)
+        return data
+
+    def find(self, message, name):
+        holder = CAPTURE.get()
+        if holder is not None and name == ALL_PARTS:  # kolmail_save_parts: the whole parsed mail, read once
+            holder["message"] = message
+            parts = mail_parts(self, message)
+            return parts[0] if parts else None
+        m = PART_NAME.match(name or "")
+        if not m:
+            return find_original(self, message, name)
+        parts = mail_parts(self, message)
+        index = int(m.group(1))
+        # the name must match too: a mail that changed under the same UID never hands out another file
+        return parts[index] if index < len(parts) and part_label(parts[index], index) == m.group(2) else None
+
+    parse.kolmail = True
+    client_class._parse_email_data = parse
+    client_class._find_attachment_part = find
+    add_whole_tool()
+
+
+def add_whole_tool():
+    if WHOLE_TOOLS:
+        return
+    from mcp_email_server import app as server
+    from mcp_email_server.application.reads import GetEmailContentQuery
+    from mcp_email_server.runtime import get_application_runtime
+    from pydantic import TypeAdapter
+
+    @server.mcp.tool(
+        description="KOL Mail: one mail as get_emails_content gives it plus a 'kolmail' object: To/Cc/Bcc/Reply-To one "
+                    "by one, the HTML body, every file with its index (download one with the attachment name "
+                    "'kolmail-part:<index>:<name>') and delivery details. Never marks the mail read.",
+        annotations=server._READ_ONLY_REMOTE,
+    )
+    async def kolmail_get_email(account_name: str, email_id: str, mailbox: str = "INBOX",
+                                max_body_length: int = 30000) -> dict:
+        GetEmailContentQuery(account_name=account_name, email_ids=(email_id,), mailbox=mailbox,
+                             max_body_length=max_body_length).validate()
+        service = get_application_runtime().reads.content
+        account = service._accounts.resolve(account_name)
+        access = service._providers.open(account.account_name, expected_mode=account.mode)
+        handler = getattr(access.provider, "_handler", None)
+        if handler is None:
+            raise RuntimeError("this account type cannot be read whole")
+        token = WANT_EXTRAS.set(True)
+        try:
+            data = await asyncio.wait_for(handler.incoming_client.get_email_body_by_id(
+                email_id, mailbox, False, allowed_senders=list(access.account.allowed_senders),
+                max_body_length=max_body_length), READ_TIMEOUT)
+        finally:
+            WANT_EXTRAS.reset(token)
+        if not data:
+            return {"emails": [], "failed_ids": [email_id]}
+        email = {"email_id": data["email_id"], "message_id": data.get("message_id"),
+                 "in_reply_to": data.get("in_reply_to"), "references": data.get("references"),
+                 "subject": data.get("subject"), "sender": data.get("from"), "recipients": data.get("to") or [],
+                 "date": TypeAdapter(type(data.get("date"))).dump_python(data.get("date"), mode="json")
+                 if data.get("date") is not None else None,
+                 "body": data.get("body") or "", "attachments": data.get("attachments") or [],
+                 "kolmail": data.get("kolmail") or {}}
+        return {"emails": [email], "failed_ids": []}
+
+    WHOLE_TOOLS.append(kolmail_get_email)
+
+    @server.mcp.tool(
+        description="KOL Mail: save several files of one mail with ONE read of it: file <index> goes to "
+                    "<folder>/<prefix>-<index>.part (folder must be a private directory, as for download_attachment). "
+                    "Files bigger than max_bytes are skipped. Returns {saved: {index: bytes}, skipped: [index]}.",
+        annotations=server._FILESYSTEM_WRITE,
+    )
+    async def kolmail_save_parts(account_name: str, email_id: str, folder: str, prefix: str, indexes: list[int],
+                                 mailbox: str = "INBOX", max_bytes: int = 25 * 1024 * 1024,
+                                 names: list[str] | None = None) -> dict:
+        from mcp_email_server.application.reads import AttachmentPayload, DownloadAttachmentCommand
+
+        DownloadAttachmentCommand(account_name=account_name, email_id=email_id, attachment_name=ALL_PARTS,
+                                  save_path=folder, mailbox=mailbox).validate()
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,40}", prefix or ""):
+            raise ValueError("prefix: letters, digits and - only")
+        wanted = list(dict.fromkeys(int(i) for i in indexes))
+        if not wanted or len(wanted) > SAVE_MAX_PARTS or min(wanted) < 0:
+            raise ValueError(f"indexes: 1 to {SAVE_MAX_PARTS} file numbers")
+        service = get_application_runtime().reads.attachments
+        account = service._accounts.resolve(account_name)
+        if not account.enable_attachment_download:
+            raise PermissionError("Attachment download is disabled.")
+        access = service._providers.open(account.account_name, expected_mode=account.mode)
+        handler = getattr(access.provider, "_handler", None)
+        if handler is None or not access.account.enable_attachment_download:
+            raise PermissionError("this account cannot save attachments")
+        client = handler.incoming_client
+        holder: dict = {}
+        token = CAPTURE.set(holder)
+        try:
+            await asyncio.wait_for(client.fetch_attachment(email_id, ALL_PARTS, mailbox,
+                                                           allowed_senders=list(access.account.allowed_senders)),
+                                   READ_TIMEOUT)
+        except ValueError:
+            if "message" not in holder:  # not found, or a sender outside the allowlist: nothing was read
+                raise
+            # read, but its first file cannot be exported on its own: the others still can
+        finally:
+            CAPTURE.reset(token)
+        parts = mail_parts(client, holder["message"]) if "message" in holder else []
+        saved, skipped = {}, []
+        expected = dict(zip(wanted, names, strict=True)) if names and len(names) == len(wanted) else {}
+        for index in wanted:
+            if index >= len(parts) or (expected and part_label(parts[index], index) != expected.get(index)):
+                skipped.append(index)  # a mail that changed under the same UID never fills another file's slot
+                continue
+            content = client._attachment_content(parts[index])
+            if content is None or len(content) > max_bytes:
+                skipped.append(index)
+                continue
+            name = f"{prefix}-{index}.part"
+            target = await service._artifacts.preflight(str(Path(folder) / name), name)
+            await service._artifacts.write(target, AttachmentPayload(
+                email_id=email_id, attachment_name=part_label(parts[index], index),
+                mime_type=parts[index].get_content_type(), content=content))
+            saved[str(index)] = len(content)
+        return {"saved": saved, "skipped": skipped}
+
+    WHOLE_TOOLS.append(kolmail_save_parts)
 
 
 # ---------------------------------------------------------------- catalog files a killed server left behind

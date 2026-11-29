@@ -62,8 +62,12 @@ FIELDS = {
     "owner": "待办方",
     "summary": "进展摘要",
     "chat": "聊天账号",
+    "stage": "阶段",
+    "terms": "方案/条件",
 }
 REQUIRED = ("email",)
+# Mapped so other tools can read them (list); this tool never writes them, and a renamed one never blocks writing.
+READ_ONLY = {"stage", "terms"}
 # header words that usually mean the field (compared lower-case, spaces and punctuation removed)
 SYNONYMS = {
     "email": ["邮箱", "邮件", "邮箱地址", "联系邮箱", "电子邮件", "email", "e-mail", "mail", "emailaddress", "contactemail"],
@@ -81,9 +85,11 @@ SYNONYMS = {
                 "lastmessage", "latestupdate"],
     "chat": ["聊天账号", "telegram", "tg", "discord", "dc", "telegram账号", "discord账号", "tg账号", "dc账号",
              "telegramid", "discordid", "chataccount", "chatid", "telegramdiscord", "tgdc"],
+    "stage": ["阶段", "合作阶段", "合作状态", "当前阶段", "状态", "stage", "dealstage", "status"],
+    "terms": ["方案条件", "方案", "合作条件", "合作方案", "报价方案", "条件", "terms", "dealterms"],
 }
 # Too short to look for inside a longer header ("tg" is in "lastgame"): these count only as the whole header.
-EXACT_ONLY = {"tg", "dc", "tgdc"}
+EXACT_ONLY = {"tg", "dc", "tgdc", "状态", "status", "方案", "条件"}
 OURS = ["我方", "我们", "我", "己方", "自己", "本方", "me", "us", "we", "ours", "oursside", "myturn", "our turn"]
 THEIRS = ["对方", "kol", "达人", "博主", "红人", "主播", "他们", "them", "they", "theirs", "creator", "influencer",
           "theirturn", "their turn"]
@@ -527,7 +533,8 @@ class UserSheet:
         self.sheet, self.hr = mapping["sheet"], mapping["header_row"]
         self.reload()
         self.learn_words()
-        missing = [f"{FIELDS[f]}（{h}）" for f, h in mapping["columns"].items() if f not in self.col]
+        missing = [f"{FIELDS[f]}（{h}）" for f, h in mapping["columns"].items()
+                   if f not in self.col and f not in READ_ONLY]
         if missing:
             raise UsageError(f"总表“{self.sheet}”第 {self.hr} 行的表头里找不到这些列：{'、'.join(missing)}。"
                              "列名改过的话，在页面的设置里重新对应一次")
@@ -595,7 +602,7 @@ class UserSheet:
 
     def put(self, r: int, field: str, value):
         c = self.col.get(field)
-        if not c:
+        if not c or field in READ_ONLY:
             return
         if isinstance(value, dt.datetime):
             self.g.set_date(self.sheet, r, c, value, self.hr)
@@ -981,21 +988,25 @@ def inspect(path, sheet: str | None, header_row: int | None) -> dict:
 
 
 def list_rows(mapping: dict, fields: list[str]) -> list[dict]:
-    """Rows for app.py, keyed like kol.py's list (邮箱, 频道链接, 阶段, 意向); unmapped ones are empty."""
+    """Rows for app.py, keyed like kol.py's list (邮箱, 频道链接, 阶段, 意向); unmapped ones are empty. "行" is the
+    row's number in the sheet."""
     _, _, rows, _ = read_file_rows(RAW_WORKBOOK, mapping["sheet"], mapping)
     hr = mapping["header_row"]
     headers = rows[hr - 1] if hr - 1 < len(rows) else []
     by_text = {norm_header(h): i for i, h in reversed(list(enumerate(headers))) if text(h)}
     idx = {f: by_text.get(norm_header(h)) for f, h in mapping["columns"].items()}
     names = {"邮箱": "email", "频道链接": "channel", "KOL": "name", "待办方": "owner", "进展摘要": "summary",
-             "聊天账号": "chat"}
+             "聊天账号": "chat", "最近联系时间": "last_contact", "阶段": "stage", "方案/条件": "terms"}
     out = []
-    for r in rows[hr:]:
+    for n, r in enumerate(rows[hr:], start=hr + 1):
         item = {}
         for f in fields:
-            i = idx.get(names.get(f, ""))
-            item[f] = text(r[i]) if i is not None and i < len(r) else ""
+            if f != "行":
+                i = idx.get(names.get(f, ""))
+                item[f] = text(r[i]) if i is not None and i < len(r) else ""
         if any(item.values()):
+            if "行" in fields:
+                item["行"] = n
             out.append(item)
     return out
 

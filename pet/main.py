@@ -7,6 +7,7 @@ one (no Tk, or a Mac with Tk 9 where the layers of pet/macdraw.py did not come u
 from __future__ import annotations
 
 import argparse
+import gc
 import sys
 import traceback
 from pathlib import Path
@@ -41,6 +42,10 @@ def main() -> int:
     root = Path(__file__).resolve().parent
     sprites = dressed(root, settings["pet"])
     outfits = sprites_mod.outfits(root, petfeed.DEFAULTS["pet"])
+    # Her frames come from the window's thread, the decoder's and the polling thread share the interpreter with it:
+    # a thread that wants it back waits at most this long (Python's default is 5 ms, a third of a frame).
+    sys.setswitchinterval(0.001)
+    gc.freeze()  # what is loaded by now lives as long as she does: the collector need not look at it again
     if sys.platform == "win32":
         from pet import win
         if not win.single_instance(args.port):

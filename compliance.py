@@ -21,7 +21,9 @@ OVERRIDE_FIELDS = ("title_zh", "fix", "cap", "patterns", "allow", "disabled")
 ACTIONS = ("revise", "review")
 EVIDENCE_MAX = 160
 IMAGE_EXT = re.compile(r"\.(png|jpe?g|webp|gif|heic|bmp)\b", re.IGNORECASE)
-URL = re.compile(r"https?://[^\s<>()\[\]{}\"'，。、；：！？【】]+", re.IGNORECASE)
+# A link ends where the ASCII ends: Japanese and Chinese are written right after it with no space between
+# ("https://example.com/pageにログイン"), and their punctuation is not part of it either.
+URL = re.compile(r"https?://[^\s<>()\[\]{}\"'\u0080-\U0010ffff]+", re.IGNORECASE)
 HAN_RUN = re.compile(r"[㐀-䶿一-鿿]+")
 LATIN = re.compile(r"[A-Za-z][A-Za-z0-9.-]{2,}")
 CLOCK_OR_DATE = re.compile(r"\d{1,2}:\d{2}|\d{1,4}[-/年月]\d{1,2}(?:[-/月日]\d{0,2})?")
@@ -248,7 +250,8 @@ def without_signature(body: str, signature: str) -> str:
 
 
 def sentences(text: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?。！？])\s+|\n+", text or "")
+    # 。！？ end a sentence with nothing after them: Chinese and Japanese put no space between two sentences
+    parts = re.split(r"(?<=[.!?])\s+|(?<=[。！？])\s*|\n+", text or "")
     return [p.strip(" \t•-*") for p in parts if p.strip(" \t•-*")]
 
 
@@ -441,7 +444,8 @@ def check_reasking_received(rule: dict, body: str, ctx: Context, v: dict) -> lis
         any(IMAGE_EXT.search(str(m.get("what") or "")) or "照片" in str(m.get("what") or "") for m in ctx.materials)
     if not sent_pictures:
         return []
-    return [s for s in sentences(body) if any(p.search(s) for p in rule["patterns"])]
+    return [s for s in sentences(body) if any(p.search(s) for p in rule["patterns"])
+            and not (rule.get("exempt") and rule["exempt"].search(s))]
 
 
 def owner_claims(text: str, rule: dict) -> tuple[list[str], list[str]]:

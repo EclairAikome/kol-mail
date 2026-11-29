@@ -276,3 +276,52 @@ def test_people_and_status_columns_are_not_guessed_as_turn_or_progress(tmp_path)
     wb.save(tmp_path / "c.xlsx")
     guess = us.inspect(tmp_path / "c.xlsx", None, None)["guess"]
     assert "owner" not in guess and "summary" not in guess and guess["email"] == "Email"
+
+
+def stage_sheet(path: Path) -> Path:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Creators"
+    ws.append(["Name", "Email", "Ball", "Progress", "阶段", "方案/条件", "付款状态"])
+    ws.append(["Ana", "ana@gmail.com", "Them", "", "已谈成", "300 USD 一条", "未付"])
+    ws.append(["Bo", "bo@mcn.example.com", "Me", "", "洽谈中", "", ""])
+    ws.append(["Cy", "bo@mcn.example.com, cy@x.com", "Me", "", "", "", ""])
+    wb.save(path)
+    return path
+
+
+STAGE_MAP = {"sheet": "Creators", "header_row": 1,
+             "columns": {"name": "Name", "email": "Email", "owner": "Ball", "summary": "Progress", "stage": "阶段",
+                         "terms": "方案/条件"}}
+
+
+def test_stage_and_terms_are_guessed_but_a_payment_status_column_is_not(tmp_path):
+    guess = us.inspect(stage_sheet(tmp_path / "s.xlsx"), None, None)["guess"]
+    assert guess["stage"] == "阶段" and guess["terms"] == "方案/条件"
+    assert "付款状态" not in guess.values()
+
+
+def test_stage_and_terms_are_never_written(tmp_path):
+    path = stage_sheet(tmp_path / "s.xlsx")
+    res = sync(path, [{"op": "event", "dir": "in", "email": "ana@gmail.com", "subject": "deal off",
+                       "time": "2026-10-20T09:00:00"}], STAGE_MAP)
+    assert res["status"] == "ok"
+    row = load_workbook(path)["Creators"][2]
+    assert [c.value for c in row][4:6] == ["已谈成", "300 USD 一条"] and row[3].value == "对方来信：deal off"
+
+
+def test_a_renamed_stage_column_never_blocks_writing(tmp_path):
+    path = stage_sheet(tmp_path / "s.xlsx")
+    m = {**STAGE_MAP, "columns": {**STAGE_MAP["columns"], "stage": "Phase", "terms": "Deal"}}
+    res = sync(path, [{"op": "event", "dir": "in", "email": "ana@gmail.com", "subject": "hi",
+                       "time": "2026-10-20T09:00:00"}], m)
+    assert res["status"] == "ok" and load_workbook(path)["Creators"]["D2"].value == "对方来信：hi"
+
+
+def test_list_gives_row_numbers_stage_terms_and_every_row_of_a_shared_address(tmp_path, monkeypatch):
+    monkeypatch.setattr(us, "RAW_WORKBOOK", str(stage_sheet(tmp_path / "s.xlsx")))
+    rows = us.list_rows(STAGE_MAP, ["行", "邮箱", "KOL", "阶段", "方案/条件", "最近联系时间"])
+    assert rows == [
+        {"行": 2, "邮箱": "ana@gmail.com", "KOL": "Ana", "阶段": "已谈成", "方案/条件": "300 USD 一条", "最近联系时间": ""},
+        {"行": 3, "邮箱": "bo@mcn.example.com", "KOL": "Bo", "阶段": "洽谈中", "方案/条件": "", "最近联系时间": ""},
+        {"行": 4, "邮箱": "bo@mcn.example.com, cy@x.com", "KOL": "Cy", "阶段": "", "方案/条件": "", "最近联系时间": ""}]

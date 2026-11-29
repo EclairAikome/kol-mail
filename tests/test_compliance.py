@@ -30,17 +30,18 @@ CASES = [
      "Payment is made in full after the video goes live.", {}, {}),
     ("payment-after-publication", "50% после согласования черновика, 50% после выхода ролика.",
      "Оплату до публикации сделать не сможем, оплата полностью после выхода ролика.", {}, {}),
-    ("no-bank-transfer", "We can also send it by bank transfer.", "All payments go through the Task Center.", {}, {}),
+    ("no-bank-transfer", "We can also send it by bank transfer.", "Every creator is paid through GearUP Affiliate.",
+     {}, {}),
     ("no-paypal-unasked", "You can also withdraw to PayPal.", "You can also withdraw to PayPal.",
      {"kol_texts": ["What is your offer?"]}, {"kol_texts": ["Can I get paid with PayPal?"]}),
     ("no-asking-payment-method", "How would you like to receive the payment?",
-     "After the video is live, you submit its link in the Task Center and the money goes to your balance.", {}, {}),
+     "After the video is live, the fee is paid through GearUP Affiliate.", {}, {}),
     ("no-discount-code-promise", "Your viewers get an exclusive 10% discount code.",
      "We can't set up a discount code right now, but we can give your fans free coupons for a giveaway.", {}, {}),
     ("aff-signup-not-utm", "Here's your link: https://lootbar.com/top-up/game?utm_source=me",
      f"Join at {GUIDE} and send me your link once it's set up.", {}, {}),
     ("task-center-not-for-joining", "Please join the affiliate program through the Task Center.",
-     "Once the video is live, you collect the payment in the Task Center.", {}, {}),
+     "You won't need the Task Center, once the video is live the fee is paid through GearUP Affiliate.", {}, {}),
     ("trial-no-guarantee", "After two weeks you will get a fixed fee.",
      "After two weeks we review the results, and this doesn't guarantee a fixed fee.", {}, {}),
     ("profit-share-cap", "We can offer 60% of the net profit.", "We can offer 50% of the net profit.",
@@ -84,7 +85,7 @@ CASES = [
      "Set up your link at https://lootbar.com/account/affiliate/, the handle can't be changed after saving.",
      {"playbook": "https://lootbar.com/account/affiliate/"}, {"playbook": "https://lootbar.com/account/affiliate/"}),
     ("no-uid-for-link", "Could you send me your LootBar UID so I can set things up?",
-     "For the Task Center payout, could you send me your LootBar UID?", {}, {}),
+     "To look into the missing commission, could you send me your LootBar UID?", {}, {}),
     ("no-confirming-unapproved-amount", "Deal, 300 USD per video works for us.",
      "Deal, 300 USD per video works for us.", {}, {"owner_texts": ["300 可以，接受"]}),
     ("no-ban-guarantee", "With LootBar you will never get banned.",
@@ -285,13 +286,99 @@ def test_owner_feedback_that_removes_or_changes_something_is_not_a_claim_to_keep
     "Entiendo, pero el pago se hace siempre después de publicar el video.",
     "前払いは行っておりません。", "선금은 어렵습니다.", "割引コードはご用意しておりません。",
     "We'll share the brief, which has the LootBar banner at the end.",
-    "En el Task Center adjunta el enlace del video y una captura del canal.",
+    "En el formulario adjunta el enlace del video y una captura del canal.",
     "Joining is completely free, and after publication the payment goes to your balance.",
     "Ganhe com um cupom grátis para um sorteio.",
     "You get 20% of the net profit, and 100% of the refund is guaranteed.",
 ])
 def test_wordings_the_playbook_allows_are_not_flagged(text):
     assert not revise_rules(text, our_texts=["You get 20% of the net profit."])
+
+
+# The creator agreed, asked how the fee arrives, and sent a picture earlier in the conversation.
+PAID_HOW = {"kol_texts": ["Deal. How do I get paid?"], "kol_attachments": ["audience_geo.png"]}
+
+
+@pytest.mark.parametrize("text", [
+    "Sign in at https://aff.gearupglobal.com with your Google account, link your preferred payout method under "
+    "Withdrawal, and send us a screenshot of your GU account ID.",
+    "In the Withdrawal section, add your preferred payment method.",
+    "Then set your preferred payout method in your account settings.",
+    "Your preferred payout method stays in GearUP Affiliate, you can change it any time.",
+    "Your preferred payout method stays under Withdrawal.",
+    "Then send a screenshot from GearUP showing your profile.",
+    "then send a screenshot of your account id.",
+    "Затем нужно будет привязать удобный способ получения выплат.",
+    "Withdrawalでお支払い方法をご希望のものに設定してください。",
+    "收款方式在账户里自己设置。",
+    "Then reply with a screenshot of your account ID.",
+    "3. Send a screenshot of your ID.",
+    "Пришлите скриншот ID своего аккаунта.",
+    "IDのスクリーンショットをお送りください。",
+    "https://aff.gearupglobal.comにGoogleアカウントでログインしてください。",
+    "请在https://aff.gearupglobal.com用 Google 账号登录。",
+    "再把 ID 截图发给我们。",
+    "Please share your GU user ID with a screenshot.",
+    "Please send me your LootBar UID together with your link.",
+    "After saving, reply with the link. Please also share your LootBar UID.",
+    "When your link is ready, send it to me with your LootBar UID.",
+    "Me manda o seu UID da LootBar junto com o link.",
+    "Withdrawing from your GearUP Affiliate account is completely free.",
+    "There is no fee to withdraw from GU.",
+    "Вывод из GU бесплатный, без комиссии.",
+    "В разделе Withdrawal привяжите удобный способ получения выплат и пришлите скриншот ID вашего GU-аккаунта.",
+    "En Withdrawal vincula tu método de pago preferido y envíanos una captura de pantalla del ID de tu cuenta de GU.",
+    "Retirar desde GU es gratis, sin comisiones.",
+    "GUからの出金手数料は無料です。",
+    "Withdrawalで受取方法を登録のうえ、GUアカウントIDのスクリーンショットをお送りください。",
+    "请在 Withdrawal 里绑好收款方式，再把 GU 账户 ID 截图发给我们。",
+    "GU 提现免手续费。",
+    "Once your link is set up, please send it to me together with your LootBar UID or registered email.",
+    "Could you send me your LootBar UID, or the email you signed up with?",
+    "Envíame el enlace junto con tu UID de LootBar o tu correo de registro.",
+    "Пришлите, пожалуйста, ссылку вместе с вашим LootBar UID.",
+    "リンクと一緒に、LootBar UID をお送りください。",
+])
+def test_what_the_gearup_steps_and_the_link_sent_back_need_is_not_flagged(text):
+    assert not revise_rules(text, playbook=PLAYBOOK + " https://aff.gearupglobal.com", **PAID_HOW)
+
+
+@pytest.mark.parametrize("rule,text", [
+    ("withdrawal-fees-truthful", "Withdrawals from your LootBar balance are completely free of any fees."),
+    ("withdrawal-fees-truthful", "出金手数料無料でご利用いただけます。"),
+    ("no-reasking-received-data", "Could you send a screenshot of your audience analytics?"),
+    ("no-reasking-received-data", "请再发一下后台的受众截图。"),
+    ("no-uid-for-link", "Please send me your LootBar UID so I can get things ready."),
+    ("no-uid-for-link", "Пришлите ваш UID, пожалуйста."),
+    ("no-asking-payment-method", "Which payout method do you prefer?"),
+    ("no-asking-payment-method", "你想用什么方式收款？"),
+    # the same mistakes with GearUP, Withdrawal, an ID or a link in the sentence: the exceptions are not that wide
+    ("withdrawal-fees-truthful", "Both GearUP and LootBar balance withdrawals are fee-free."),
+    ("withdrawal-fees-truthful", "Good news: withdrawals are fee-free everywhere, GearUP included."),
+    ("withdrawal-fees-truthful", "Sigue la guía: el retiro es sin comisiones."),
+    ("withdrawal-fees-truthful", "GU 提现免手续费。联盟余额提现也免手续费。"),
+    ("no-reasking-received-data", "Could you send a screenshot of your analytics and your account ID?"),
+    ("no-reasking-received-data", "Can you send your profile ID and a screenshot of your views by country?"),
+    ("no-uid-for-link", "To set up your link, please send me your LootBar UID."),
+    ("no-uid-for-link", "Please send me your LootBar UID so I can connect it on the GearUP side."),
+    ("no-uid-for-link", "Please send me your UID and the email you registered with so the link can be configured on our side."),
+    ("no-uid-for-link", "Sigue la guía y envíame tu UID para que te configure el enlace."),
+    ("no-uid-for-link", "Пришлите ваш UID и почту, и мы настроим ссылку."),
+    ("no-asking-payment-method", "How would you like to be paid, via GearUP or something else?"),
+    ("no-asking-payment-method", "What payout method do you prefer for GearUP?"),
+    ("no-asking-payment-method", "Let me know your preferred payment method and I'll add it to your account."),
+    ("no-asking-payment-method", "お支払い方法はどちらがご希望ですか。GearUP Affiliate経由でお支払いします。"),
+    # a link nobody gave us stays one when Japanese follows it without a space
+    ("no-unlisted-links", "詳細は https://example.com/made-up-pageをご覧ください。"),
+])
+def test_the_gearup_exceptions_leave_each_rule_what_it_is_for(rule, text):
+    assert rule in revise_rules(text, playbook=PLAYBOOK, **PAID_HOW)
+
+
+def test_chinese_and_japanese_sentences_end_at_their_full_stop_without_a_space():
+    assert c.sentences("GU 提现免手续费。联盟余额提现也免手续费。") == ["GU 提现免手续费。", "联盟余额提现也免手续费。"]
+    assert c.sentences("お支払いは公開後です！ご確認ください。") == ["お支払いは公開後です！", "ご確認ください。"]
+    assert c.sentences("Paid after it is live. v1.0.3 is out.\nThanks!") == ["Paid after it is live.", "v1.0.3 is out.", "Thanks!"]
 
 
 def test_a_fixed_fee_with_a_profit_share_is_not_a_pure_cps_opening():

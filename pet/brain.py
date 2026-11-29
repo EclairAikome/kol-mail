@@ -9,6 +9,12 @@ A click on the little letter she holds (or on a new-mail bubble) opens KOL Mail;
 touch, and she reacts to it depending on where (REACTIONS), with a line in a small speech bubble. A pet without a
 part map has no letter to aim at: a click anywhere opens KOL Mail, as before.
 
+Where the app has a to-do tool (settings "todo"), she also brings up one thing to do at a time: a bubble like a mail's
+with up to three buttons under it (done, later, help me). The answer goes back to the app (on_button). While something
+is due she carries a small tag with the count ("欠 3 件"); a click on it opens the 待办 view. A mail's bubble is never
+covered by a reminder: the reminder waits for it to go. An answer that never reaches the app (the client tries it a
+few times) brings the reminder back, saying it was not recorded.
+
 An outfit with a move of its own ("show": throwing a snowball, a dance) plays it when her body is touched, and now
 and then by herself while nothing else is going on (SHOW_EVERY). Choosing another outfit makes the pet leave: the app
 starts it again in the new one."""
@@ -26,6 +32,12 @@ NOTIFY_FOR = 120.0       # seconds the pet keeps holding up the envelope after n
 DOZE_AFTER = 20 * 60.0   # seconds without anything happening before it falls asleep
 FIRST_POLL_MAX_AGE = 60  # on start, mail older than this is not announced again (a restarted pet saw it already)
 OFFLINE_EXIT = 90.0      # seconds without an answer from the app before the pet gives up
+TODO_FOR = 75.0          # seconds a to-do reminder stays up unless answered
+TODO_STICKY_FOR = 600.0  # the same for one that is overdue or was brought up a few times already
+ACT_LOST = "没记上，稍后再点一次"  # a button's answer that never reached the app
+TODO_LINES = {"done": ["好耶，划掉一件！", "收到，记下啦", "又清掉一件～"], "snooze": ["好，过会儿再叫你", "那我晚点再来"],
+              "help": ["交给我，备好了叫你", "我去准备，稍等哦"], "drop": ["好，这件不管了"],
+              "confirm": ["好，那我接着盯", "记下了，还欠着"]}
 
 # body part -> (the state she plays, what she may say)
 REACTIONS = {
@@ -51,6 +63,10 @@ class Bubble:
     more: int = 0        # further mails that arrived while this bubble was up
     until: float = 0.0
     say: bool = False    # a line after a touch, not a mail
+    reminder: bool = False  # from the to-do tool, not a mail
+    todo: int = 0        # the to-do item a reminder is about (0 for a notice without one)
+    buttons: tuple = ()  # (action, label) of each button under a reminder
+    tag: bool = False    # the small count of what is due, there for as long as something is
 
 
 class Brain:
@@ -74,12 +90,20 @@ class Brain:
         self.notify_until = 0.0
         self.bubble_: Bubble | None = None
         self.said: Bubble | None = None
+        self.todo: dict | None = None       # {"due", "open"} from the app's to-do tool, None without one
+        self.todo_wait: list[dict] = []     # reminders that came while a mail's bubble was up, oldest first
+        self.todo_shown: dict | None = None  # the one whose bubble is up, should a mail push it aside
+        self.todo_answered: dict[int, dict] = {}  # item -> the reminder answered last, until the answer is surely in
+        self.tag_off: int | None = None     # the count whose tag was closed with a right click
         self.drag_dir: str | None = None
         self.quit_reason: str | None = None
 
     # ---------------------------------------------------------------- from the app
 
     def on_poll(self, data: dict):
+        if isinstance(data.get("act_failed"), dict):  # not an answer from the app: the client's word that one was lost
+            self.on_act_failed(data["act_failed"])
+            return
         t = self.now()
         self.last_answer = t
         if data.get("boot") and self.boot and data["boot"] != self.boot:
@@ -97,6 +121,7 @@ class Brain:
         self.busy = data.get("busy")
         self.error = data.get("error")
         self.off_hours = bool(data.get("off_hours"))
+        self.todo = data["todo"] if isinstance(data.get("todo"), dict) else None
         events = data.get("events") or []
         if self.first_poll:
             events = [e for e in events if self.wall() - float(e.get("at", 0)) <= FIRST_POLL_MAX_AGE]
@@ -104,6 +129,8 @@ class Brain:
         for e in events:
             if e.get("kind") == "mail":
                 self.on_mail(e)
+            elif e.get("kind") == "todo":
+                self.on_todo(e)
 
     def on_offline(self):
         if self.now() - self.last_answer > OFFLINE_EXIT:
@@ -118,13 +145,82 @@ class Brain:
         if self.settings.get("muted"):
             return
         b = self.bubble_
-        if b and b.until > t:
+        if b and b.until > t and b.reminder and self.todo_shown is not None:
+            self.todo_wait = [self.todo_shown, *self.todo_wait][:3]  # it gives way to the mail and comes back after
+            self.todo_shown = None
+        if b and b.until > t and not b.reminder:
             b.more += int(e.get("count") or 1)
             b.title, b.line1, b.line2, b.link = e.get("title", ""), e.get("line1", ""), e.get("line2", ""), e.get("link", "")
             b.until = t + BUBBLE_FOR
         else:
             self.bubble_ = Bubble(e.get("title", ""), e.get("line1", ""), e.get("line2", ""), e.get("link") or self.url,
                                   until=t + BUBBLE_FOR)
+
+    def on_todo(self, e: dict):
+        """One thing to do (or a notice from the to-do tool), with its buttons."""
+        t = self.now()
+        b = self.bubble_
+        if b and b.until > t and not b.reminder:
+            self.todo_wait = [*self.todo_wait, e][-3:]  # a mail's bubble is up: shown when it has gone (bubble())
+            return
+        self.last_activity = t
+        self.oneshot = ("hop", t + self.loop_ms("hop") / 1000)
+        if self.settings.get("muted"):
+            return
+        self.said = None
+        buttons = tuple((str(x.get("id")), str(x.get("label"))) for x in e.get("buttons") or []
+                        if isinstance(x, dict) and x.get("id") and x.get("label"))[:3]
+        try:
+            item = int(e.get("id") or 0)
+        except (TypeError, ValueError):
+            item = 0
+        self.bubble_ = Bubble(str(e.get("title") or ""), str(e.get("line1") or ""), str(e.get("line2") or ""),
+                              e.get("link") or self.url, until=t + (TODO_STICKY_FOR if e.get("sticky") else TODO_FOR),
+                              todo=item, buttons=buttons if item else (), reminder=True)
+        self.todo_shown = e
+
+    def tag(self) -> Bubble | None:
+        """The count of what is due, while she is at work and nothing else is said."""
+        try:
+            due = int((self.todo or {}).get("due") or 0)
+        except (TypeError, ValueError):
+            due = 0
+        if due <= 0:
+            self.tag_off = None  # nothing due: the next count shows again, whatever was closed before
+        if due <= 0 or self.off_hours or self.settings.get("muted") or self.tag_off == due or not self.url:
+            return None
+        return Bubble(f"欠 {due} 件", "", "", self.url + "#todo", say=True, tag=True)
+
+    def on_button(self, index: int) -> tuple | None:
+        """A click on a reminder's button: ("act", item, action) for the app, or ("open", link) for the page."""
+        t = self.now()
+        b = self.bubble_
+        if not (b and b.until > t and 0 <= index < len(b.buttons)):
+            return None
+        action = b.buttons[index][0]
+        self.bubble_ = None
+        self.last_activity = t
+        if action == "open":
+            return ("open", b.link or self.url)
+        lines = TODO_LINES.get(action)
+        if lines and not self.settings.get("muted"):
+            self.said = Bubble(self.pick(lines), "", "", "", until=t + SAY_FOR, say=True)
+        if self.todo_shown is not None:  # kept until the answer is in, in case it never gets there
+            self.todo_answered = {**self.todo_answered, b.todo: self.todo_shown}
+            self.todo_answered = dict(list(self.todo_answered.items())[-5:])
+        return ("act", b.todo, action)
+
+    def on_act_failed(self, body: dict):
+        """A button's answer never reached the app, after the client's retries: the reminder comes back, saying so."""
+        try:
+            item = int(body.get("id") or 0)
+        except (TypeError, ValueError):
+            item = 0
+        e = self.todo_answered.pop(item, None)
+        if e is not None:
+            self.todo_wait = [{**e, "line2": ACT_LOST}, *self.todo_wait][:3]
+        elif not self.settings.get("muted"):
+            self.said = Bubble(ACT_LOST, "", "", "", until=self.now() + SAY_FOR * 2, say=True)
 
     # ---------------------------------------------------------------- from the mouse
 
@@ -168,10 +264,19 @@ class Brain:
             self.notify_until = 0.0
             self.last_activity = self.now()
             return link
+        if self.said and self.said.until > self.now():
+            self.said = None
+            return None
         self.said = None
+        tag = self.tag()
+        if tag:  # the count: the list of what is due
+            self.last_activity = self.now()
+            return tag.link
         return None
 
     def dismiss_bubble(self):
+        if not (self.bubble_ or self.said) and self.tag():
+            self.tag_off = int(self.todo["due"])  # until the count changes
         self.bubble_ = None
         self.said = None
 
@@ -230,6 +335,8 @@ class Brain:
         t = self.now()
         if self.bubble_ and self.bubble_.until <= t:
             self.bubble_ = None
+        if self.bubble_ is None and self.todo_wait:
+            self.on_todo(self.todo_wait.pop(0))
         if self.said and self.said.until <= t:
             self.said = None
-        return self.bubble_ or self.said
+        return self.bubble_ or self.said or self.tag()
