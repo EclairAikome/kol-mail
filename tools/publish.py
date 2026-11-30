@@ -55,7 +55,8 @@ ALLOWED_EMAIL = re.compile(
     r"|^(a|li|li2|name)@163\.com$|^li@qq\.com$|^a@icloud\.com$|^x@outlook\.com$"
     # an address on a video site's domain must not be read as a link to it (tests/test_materials.py)
     r"|^gamer@youtube\.com$"
-    r"|@users\.noreply\.github\.com$|^noreply@anthropic\.com$", re.IGNORECASE)
+    r"|@users\.noreply\.github\.com$|^noreply@anthropic\.com$"
+    r"|^git@github\.com$", re.IGNORECASE)  # GitHub's SSH address in a repository URL, nobody's mailbox
 TEXT_SUFFIXES = {".py", ".md", ".txt", ".json", ".html", ".js", ".css", ".ps1", ".cmd", ".toml", ".cfg", ".ini", ".sh",
                  ".yml", ".yaml", ""}
 MAX_PNG = 3 * 1024 * 1024  # the desktop pet's pictures: five frames each, under 0.5 MB

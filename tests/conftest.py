@@ -65,3 +65,17 @@ def _no_lookups_from_tests(monkeypatch):
     monkeypatch.setattr(mailfind, "doh_mx", none)
     monkeypatch.setattr(mailfind, "fetch", no_file)
     monkeypatch.setattr(mailfind, "answers", no_answer)
+
+
+@pytest.fixture(autouse=True)
+def _no_butler_of_this_machine(monkeypatch):
+    """A test never finds and runs a butler (I have ADHD Agent) cloned on the machine it runs on: the to-do tool is
+    only ever the one a test names."""
+    import butlerkeeper
+    real = butlerkeeper.find
+    # with a home folder given (a test's own temporary one) it looks; this machine's own home is never searched
+    monkeypatch.setattr(butlerkeeper, "find", lambda home=None, app_dir=None: real(home, app_dir) if home else None)
+    import sys
+    app = sys.modules.get("app")
+    if app is not None:
+        monkeypatch.setattr(app, "todo_found", {"at": -1e9, "path": None})

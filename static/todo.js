@@ -18,6 +18,85 @@
       n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
     return n;
   };
+  // The tool writes its material and summaries in Markdown. They are drawn here as headings, lists, tables, bold
+  // words and links, every piece of text still a text node: nothing it says is ever parsed as HTML, and a link is
+  // only made for an http(s) address.
+  const LINK = /https?:\/\/[^\s<>"'`）)】\]|，。；！？]+/g;
+  function inline(s) {
+    const out = [];
+    const re = /\*\*(.+?)\*\*|`([^`]+)`|(【[^】]{1,40}】)/g;
+    let at = 0, m;
+    const plain = t => {  // a run of plain words, its web addresses made into links
+      let i = 0, l;
+      LINK.lastIndex = 0;
+      while ((l = LINK.exec(t))) {
+        if (l.index > i) out.push(t.slice(i, l.index));
+        const url = l[0].replace(/[.,;:!?]+$/, "");
+        out.push(el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: url }));
+        i = l.index + url.length;
+        LINK.lastIndex = i;
+      }
+      if (i < t.length) out.push(t.slice(i));
+    };
+    while ((m = re.exec(s))) {
+      if (m.index > at) plain(s.slice(at, m.index));
+      if (m[1] !== undefined) out.push(el("strong", {}, ...inline(m[1])));
+      else if (m[2] !== undefined) out.push(el("code", { text: m[2] }));
+      else out.push(el("span", { class: "hold", text: m[3] }));
+      at = m.index + m[0].length;
+    }
+    if (at < s.length) plain(s.slice(at));
+    return out;
+  }
+  const cells = line => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+  function md(text) {
+    const box = document.createDocumentFragment();
+    const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+    for (let i = 0; i < lines.length;) {
+      const line = lines[i], t = line.trim();
+      if (!t) { i++; continue; }
+      let m;
+      if ((m = /^(#{1,4})\s+(.*)$/.exec(t))) {
+        box.append(el(m[1].length <= 2 ? "h3" : "h4", {}, ...inline(m[2]))); i++; continue;
+      }
+      if ((m = /^\*\*([^*]+)\*\*\s*[:：]?\s*$/.exec(t))) {  // a line that is only bold words: a small heading
+        box.append(el("h4", {}, ...inline(m[1]))); i++; continue;
+      }
+      if (t.startsWith("|")) {
+        const rows = [];
+        while (i < lines.length && lines[i].trim().startsWith("|")) rows.push(lines[i++]);
+        const body = rows.filter(r => !/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(r.trim()));
+        const head = rows.length > 1 && body.length < rows.length ? body.shift() : null;
+        box.append(el("div", { class: "tbl" }, el("table", {},
+          head && el("thead", {}, el("tr", {}, cells(head).map(c => el("th", {}, ...inline(c))))),
+          el("tbody", {}, body.map(r => el("tr", {}, cells(r).map(c => el("td", {}, ...inline(c)))))))));
+        continue;
+      }
+      if (/^([-*•]|\d+[.、)])\s+/.test(t)) {
+        const ordered = /^\d/.test(t), items = [];
+        while (i < lines.length && /^\s*([-*•]|\d+[.、)])\s+/.test(lines[i]) && /^\d/.test(lines[i].trim()) === ordered) {
+          items.push(el("li", {}, ...inline(lines[i].trim().replace(/^([-*•]|\d+[.、)])\s+/, ""))));
+          i++;
+          while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*•]|\d+[.、)])\s+/.test(lines[i])) {
+            items[items.length - 1].append(el("br"), ...inline(lines[i].trim()));  // a list item's own next line
+            i++;
+          }
+        }
+        box.append(el(ordered ? "ol" : "ul", {}, items));
+        continue;
+      }
+      const para = el("p");
+      while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|\||([-*•]|\d+[.、)])\s)/.test(lines[i].trim())
+             && !/^\*\*[^*]+\*\*\s*[:：]?\s*$/.test(lines[i].trim())) {
+        if (para.childNodes.length) para.append(el("br"));
+        para.append(...inline(lines[i].trim()));
+        i++;
+      }
+      box.append(para);
+    }
+    return box;
+  }
+
   async function call(path, body) {
     const init = { headers: { "X-KOL-Mail": "1" } };
     if (body !== undefined) {
@@ -53,11 +132,25 @@
     #todoView .why { border-left: 3px solid var(--line); padding: 2px 10px; margin: 10px 0; white-space: pre-wrap;
       color: var(--muted); }
     #todoView .acts { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; align-items: center; }
-    #todoView .material { white-space: pre-wrap; word-break: break-word; border: 1px solid var(--line); border-radius: 8px;
-      padding: 12px 14px; background: var(--card); margin-top: 6px; }
-    #todoView .digest { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; background: var(--card);
-      margin-bottom: 14px; white-space: pre-wrap; }
-    #todoView .digest h3 { margin: 0 0 6px; }
+    #todoView .material { word-break: break-word; border: 1px solid var(--line); border-radius: 8px;
+      padding: 6px 18px 10px; background: var(--card); margin-top: 6px; line-height: 1.65; max-width: 920px; }
+    #todoView .digest { border: 1px solid var(--line); border-radius: 8px; padding: 12px 18px; background: var(--card);
+      margin-bottom: 14px; line-height: 1.65; max-width: 920px; }
+    #todoView .digest > h3:first-child { margin: 0 0 6px; }
+    #todoView .md p { margin: 8px 0; }
+    #todoView .md h3 { font-size: 15px; margin: 16px 0 6px; }
+    #todoView .md h4 { font-size: 14px; margin: 14px 0 4px; color: var(--text); }
+    #todoView .md ul, #todoView .md ol { margin: 6px 0; padding-left: 22px; }
+    #todoView .md li { margin: 3px 0; }
+    #todoView .md code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; background: var(--panel);
+      border-radius: 4px; padding: 1px 5px; }
+    #todoView .md a { color: var(--accent); word-break: break-all; }
+    #todoView .md .hold { color: var(--warn); font-weight: 600; white-space: nowrap; }
+    #todoView .md .tbl { overflow-x: auto; margin: 8px 0; }
+    #todoView .md table { border-collapse: collapse; font-size: 13px; }
+    #todoView .md th, #todoView .md td { border: 1px solid var(--line); padding: 5px 10px; text-align: left;
+      vertical-align: top; }
+    #todoView .md th { background: var(--panel); font-weight: 600; white-space: nowrap; }
     #todoView .note { color: var(--muted); font-size: 12px; }
     #todoView .note.err { color: var(--warn); }
     @media (max-width: 800px) {
@@ -66,7 +159,7 @@
     }
   ` }));
 
-  const st = { data: null, sel: null, timer: null, busy: false };
+  const st = { data: null, sel: null, sum: null, timer: null, busy: false };
   const btn = el("button", { class: "act", id: "todoBtn", type: "button", hidden: true,
                              title: "答应过达人的事、谈成之后还没办的事" }, "待办", el("span", { class: "n", hidden: true }));
   const anchor = $t("#chatBtn") || $t("#composeBtn");
@@ -89,7 +182,7 @@
     ["拿不准，看一眼", i => i.confidence !== "sure"],
   ];
   // what needs no doing right now starts folded away: a long list is not what one opens this view for
-  const folded = new Set(["等对方", "拿不准，看一眼", "最近了结的"]);
+  const folded = new Set(["等对方", "拿不准，看一眼", "最近了结的", "小结"]);
   function group(name, rows) {
     const shut = folded.has(name) && !rows.some(r => r.classList.contains("on"));
     const head = el("button", { class: "it grp", type: "button", onclick: () => {
@@ -143,9 +236,24 @@
         i.prep_state === "wanted" && el("span", { text: "正在备料" })));
   }
 
+  // the opening and closing summaries and weekly look backs of the last two weeks (the tool's list "summaries"):
+  // one that popped up and was clicked away can be read again here any time
+  function sumRow(s) {
+    return el("button", { class: "it" + (st.sum === s.id ? " on" : ""), type: "button", onclick: () => pickSum(s.id) },
+      el("div", { text: `${s.day.slice(5)} ${s.title}` }));
+  }
+
+  function pickSum(id) {
+    st.sum = id; st.sel = null;
+    if (location.hash !== "#todo") history.replaceState(null, "", "#todo");
+    draw();
+  }
+
   function draw() {
     const d = st.data || {}, items = d.items || [], rest = new Set(items);
     const parts = [];
+    const sums = d.summaries || [];
+    if (sums.length) parts.push(...group("小结", sums.map(sumRow)));
     for (const [name, test] of GROUPS) {
       const mine = items.filter(i => rest.has(i) && test(i));
       mine.forEach(i => rest.delete(i));
@@ -171,7 +279,7 @@
   jotAdd.addEventListener("click", add);
 
   function pick(id) {
-    st.sel = id;
+    st.sel = id; st.sum = null;
     const want = "#todo=" + id;
     if (location.hash !== want) history.replaceState(null, "", want);
     draw();
@@ -189,7 +297,7 @@
     for (const [key, name] of [["evening", "收工小结"], ["morning", "开工小结"]]) {
       if (!d[key]) continue;
       out.push(el("div", { class: "digest" }, el("h3", { text: `${name} · ${d[key].headline || ""}` }),
-        el("div", { text: d[key].body || "" }), d[key].note && el("div", { class: "note", text: d[key].note })));
+        el("div", { class: "md" }, md(d[key].body || "")), d[key].note && el("div", { class: "note", text: d[key].note })));
     }
     return out;
   }
@@ -198,6 +306,12 @@
     const d = st.data || {};
     const all = [...(d.items || []), ...(d.closed_today || [])];
     const i = all.find(x => x.id === st.sel);
+    const s = !i && st.sum && (d.summaries || []).find(x => x.id === st.sum);
+    if (s) {
+      put(pane, el("div", { class: "digest" }, el("h3", { text: `${s.day} ${s.title}` }), el("div", { class: "md" }, md(s.body))),
+        el("div", { class: "acts" }, el("button", { class: "act", type: "button", onclick: () => pickSum(null) }, "回到总览")));
+      return;
+    }
     if (!i) {
       const w = d.work || {};
       put(pane, ...digests(),
@@ -242,7 +356,7 @@
         el("span", { class: "note", text: "提醒错了：" }),
         ...["已经做了", "不该我做", "时机不对", "太烦", "料不能用"].map(r =>
           el("button", { class: "act", type: "button", onclick: () => act(i.id, "wrong", r) }, r))),
-      i.prep_state === "wanted" && el("div", { class: "note", text: "正在备料，备好了桌宠会说一声。" }),
+      i.prep_state === "wanted" && el("div", { class: "note", text: "正在备料，十分钟内备好，备好了会显示在这里。" }),
       i.prep_state === "failed" && el("div", { class: "note err",
         text: (i.prep || "").startsWith("没备成") ? `${i.prep}。可以再点一次“帮我备料”。` : "这次没备成，可以再点一次“帮我备料”。" }),
       i.prep_state === "stale" && el("div", { class: "note err", text: "对方有新消息，这份料可能过时了。点“帮我备料”重备一份。" }),
@@ -253,13 +367,16 @@
           i.prep_draft && el("button", { class: "act", type: "button",
             onclick: e => navigator.clipboard.writeText(i.prep_draft).then(() => { e.target.textContent = "已复制"; }) }, "复制草稿"),
           el("span", { class: "note", text: `${i.prep_at} 备的，发之前自己过目` })),
-        el("div", { class: "material", text: i.prep })));
+        el("div", { class: "material md" }, md(i.prep)),
+        i.prep_zh && el("div", { class: "acts" }, el("strong", { text: "草稿的中文意思" })),
+        i.prep_zh && el("div", { class: "material md" }, md(i.prep_zh))));
   }
 
   function fromHash() {
     const m = /^#todo(?:=([A-Za-z0-9_-]{1,40}))?$/.exec(location.hash);
     if (!m) { if (!view.hidden) show(false); return; }
     st.sel = m[1] && /^\d+$/.test(m[1]) ? Number(m[1]) : null;
+    st.sum = null;
     show(true);
   }
 

@@ -73,7 +73,9 @@ DEFAULTS = {
     },
     "todo": {
         "command": [],               # a to-do tool of your own, as a command line: ["python", "C:\\...\\tool.py"].
-                                     # Empty = no 待办 anywhere (see the 待办 section of app.py for what it is asked)
+                                     # Empty: the butler (I have ADHD Agent) when it is cloned into one of
+                                     # butlerkeeper.places, else no 待办 anywhere (see the 待办 section of app.py)
+        "auto": True,                # false: never look for the butler; only "command" counts
     },
 }
 

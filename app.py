@@ -22,6 +22,7 @@ import math
 import os
 import random
 import re
+import platform
 import secrets
 import shutil
 import sqlite3
@@ -61,6 +62,7 @@ import materials  # noqa: E402
 import mobile  # noqa: E402
 import feedback  # noqa: E402
 import updater  # noqa: E402
+import butlerkeeper  # noqa: E402
 import outgoing  # noqa: E402
 import received  # noqa: E402
 import replyflow  # noqa: E402
@@ -11699,9 +11701,68 @@ TODO_ACTIONS = {"done", "drop", "snooze", "help", "confirm", "reopen", "due", "f
 todo_state: dict = {"badge": None, "error": None, "work_at": 0.0, "working": False, "again": False, "rerun": False}
 
 
+TODO_FIND_EVERY = 600      # seconds between two looks for the butler when settings name no tool
+todo_found: dict = {"at": -1e9, "path": None}
+
+
 def todo_command() -> list[str]:
-    cmd = (CFG.get("todo") or {}).get("command")
-    return [str(c) for c in cmd] if isinstance(cmd, list) and cmd and not DEV else []
+    """What settings.json names; when it names nothing and todo.auto is on (the default), the butler (I have ADHD
+    Agent) if it is cloned into one of butlerkeeper's places, run with this Python. Nothing in a dev copy."""
+    if DEV:
+        return []
+    todo = CFG.get("todo") or {}
+    cmd = todo.get("command")
+    if isinstance(cmd, list) and cmd:
+        return [str(c) for c in cmd]
+    if todo.get("auto") is False:
+        return []
+    if time.monotonic() - todo_found["at"] >= TODO_FIND_EVERY:
+        todo_found.update(at=time.monotonic(), path=butlerkeeper.find())
+    return butlerkeeper.command(todo_found["path"]) if todo_found["path"] else []
+
+
+def todo_butler() -> Path | None:
+    """The butler.py the to-do command runs, when it is the butler (found, or named in the settings)."""
+    cmd = todo_command()
+    path = next((Path(c) for c in cmd if c.endswith("butler.py")), None)
+    return path if path and path.is_file() and butlerkeeper.is_butler(path) else None
+
+
+# what the butler reports goes to the maintainer's group like KOL Mail's own errors, only from a copy of the public
+# repository (a maintainer's own copy never reports), with no log lines and every mail address masked
+TODO_MASK = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
+todo_keeper: dict = {"day": "", "public": False, "version": "", "update": None, "doctor": None}
+
+
+def todo_report(where: str, error: str):
+    if not todo_keeper["public"] or not error:
+        return
+    text = TODO_MASK.sub("***@***", str(error))[:600]
+    autoreport.report(f"管家 {todo_keeper['version'] or '?'} · {where}", text,
+                      f"{platform.system()} {platform.release()} · Python {platform.python_version()}",
+                      with_log=False)
+
+
+def todo_keep(butler: Path) -> dict:
+    """Once a day: bring the butler up to its newest release (public copies only), then its own check. Runs in a
+    worker thread (git and the check take seconds); what goes wrong is reported."""
+    state = {"public": butlerkeeper.is_public_copy(butler.parent)}
+    first = butlerkeeper.doctor(butler)
+    state["version"] = str(first.get("version") or "")
+    todo_keeper.update(public=state["public"], version=state["version"])
+    if state["public"] and CFG["update"].get("enabled", True):
+        state["update"] = butlerkeeper.update(butler, state["version"])
+        if state["update"]["status"] == "error":
+            todo_report("自动更新", state["update"]["error"])
+        elif state["update"]["status"] == "updated":
+            first = state["update"]["doctor"]
+            todo_keeper["version"] = state["version"] = str(first.get("version") or "")
+    state["doctor"] = first
+    if first.get("status") == "error":
+        todo_report("自检", str(first.get("error") or "自检失败"))
+    for problem in first.get("problems") or []:
+        todo_report("自检", str(problem))
+    return state
 
 
 async def todo_run(verb: str, *args: str, payload: dict | None = None, timeout: int = 60) -> dict:
@@ -11787,8 +11848,11 @@ async def todo_work():
         # what the tool says stays out of the log (it may name a KOL): the page shows it
         log("todo work", str(res.get("status"))[:20], f"{len(res.get('reviewed') or [])} looked at,",
             f"{len(res.get('prepared') or [])} prepared,", f"{len(problems)} problem(s)")
-    except Exception as e:  # noqa: BLE001  the tool is the owner's own: its trouble is logged, never reported
+        for p in problems:  # the butler on a colleague's computer: each trouble once to the maintainer (todo_report)
+            todo_report("复查一轮", str(p))
+    except Exception as e:  # noqa: BLE001
         log("todo work failed", type(e).__name__)
+        todo_report("复查一轮跑不起来", err_text(e))
     finally:
         todo_state["working"] = False
         todo_state["work_at"] = time.monotonic()
@@ -11802,6 +11866,13 @@ async def todo_loop():
         await asyncio.sleep(TODO_TICK)
         if not todo_command():
             continue
+        butler, today = todo_butler(), datetime.now().strftime("%Y-%m-%d")
+        if butler and todo_keeper["day"] != today:  # once a day, before anything else: update and check the butler
+            todo_keeper["day"] = today
+            try:
+                await asyncio.to_thread(todo_keep, butler)
+            except Exception as e:  # noqa: BLE001
+                log("todo keep failed", type(e).__name__)
         try:
             await todo_tick()
             due = todo_working_now() and time.monotonic() - todo_state["work_at"] >= TODO_WORK_EVERY
@@ -11811,6 +11882,7 @@ async def todo_loop():
         except Exception as e:  # noqa: BLE001  never ends the loop
             if todo_state["error"] != f"待办：{err_text(e)}":
                 log("todo tick failed", type(e).__name__)  # the words are for the page, not for the log
+                todo_report("每分钟的提醒", err_text(e))
             todo_state["error"] = f"待办：{err_text(e)}"
 
 

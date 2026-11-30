@@ -353,3 +353,63 @@ def test_a_colleagues_sheet_is_copied_for_the_todo_tool_with_only_its_columns(tm
     assert second["row"] == 0 and second["emails"] == []
     assert set(first) == {"row", "emails", "name", "channel", "chat", "owner", "summary", "last_contact", "stage", "terms"}
     assert not (tmp_path / "todo_sheet.tmp").exists()
+
+
+# ---------------------------------------------------------------- the butler found by itself, its reports, its upkeep
+
+def test_with_no_command_the_butler_is_found_by_itself(monkeypatch, tmp_path):
+    butler = tmp_path / "管家" / "butler.py"
+    monkeypatch.setattr(app, "DEV", False)
+    monkeypatch.setattr(app, "todo_found", {"at": -1e9, "path": None})
+    monkeypatch.setattr(app.butlerkeeper, "find", lambda *a, **k: butler)
+    monkeypatch.setitem(app.CFG, "todo", {"command": []})
+    assert app.todo_command() == [sys.executable, str(butler)]
+    monkeypatch.setitem(app.CFG, "todo", {"command": [], "auto": False})
+    assert app.todo_command() == []
+    monkeypatch.setitem(app.CFG, "todo", {"command": ["python", "C:/own/tool.py"]})
+    assert app.todo_command() == ["python", "C:/own/tool.py"]
+    monkeypatch.setattr(app, "DEV", True)
+    assert app.todo_command() == []
+
+
+def test_with_nothing_found_there_is_no_todo(monkeypatch):
+    monkeypatch.setattr(app, "DEV", False)
+    monkeypatch.setattr(app, "todo_found", {"at": -1e9, "path": None})
+    monkeypatch.setattr(app.butlerkeeper, "find", lambda *a, **k: None)
+    monkeypatch.setitem(app.CFG, "todo", {"command": []})
+    assert app.todo_command() == []
+
+
+def test_the_butler_s_troubles_reach_the_maintainer_only_from_a_public_copy_and_masked(monkeypatch):
+    sent = []
+    monkeypatch.setattr(app.autoreport, "report", lambda where, error, detail="", **k: sent.append((where, error, k)))
+    monkeypatch.setattr(app, "todo_keeper", {"day": "", "public": False, "version": "0.2.5", "update": None,
+                                              "doctor": None})
+    app.todo_report("复查一轮", "x")
+    assert sent == []  # a maintainer's own copy says nothing
+    app.todo_keeper["public"] = True
+    app.todo_report("复查一轮", "K0001: ana.gamer@gmail.com 的私信读不了")
+    where, error, kw = sent[0]
+    assert where == "管家 0.2.5 · 复查一轮" and "ana.gamer" not in error and "***@***" in error
+    assert kw.get("with_log") is False
+
+
+def test_a_round_s_errors_are_reported_one_by_one(tool, monkeypatch):
+    sent = []
+    monkeypatch.setattr(app, "todo_report", lambda where, error: sent.append((where, error)))
+    tool.answers(work={"status": "ok", "errors": ["找不到 CodeMaker 命令行", "K0001: 读不了"], "reviewed": []})
+    asyncio.run(app.todo_work())
+    assert sent == [("复查一轮", "找不到 CodeMaker 命令行"), ("复查一轮", "K0001: 读不了")]
+
+
+def test_once_a_day_the_butler_is_updated_and_checked_and_its_problems_reported(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(app, "todo_report", lambda where, error: sent.append((where, error)))
+    monkeypatch.setattr(app, "todo_keeper", {"day": "", "public": False, "version": "", "update": None, "doctor": None})
+    monkeypatch.setattr(app.butlerkeeper, "is_public_copy", lambda folder: True)
+    monkeypatch.setattr(app.butlerkeeper, "doctor", lambda b: {"status": "problems", "version": "0.2.4",
+                                                              "problems": ["选的是 CodeMaker，但哪里都没找到它的命令行"]})
+    monkeypatch.setattr(app.butlerkeeper, "update", lambda b, v: {"status": "error", "error": "本地改过 review.py"})
+    state = app.todo_keep(tmp_path / "butler.py")
+    assert state["update"]["status"] == "error" and app.todo_keeper["public"] is True
+    assert ("自动更新", "本地改过 review.py") in sent and ("自检", "选的是 CodeMaker，但哪里都没找到它的命令行") in sent
