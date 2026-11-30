@@ -437,8 +437,18 @@ def find_open_workbook(path: Path):
         except Exception:
             continue
         if os.path.normcase(name) == target:
-            obj = rot.GetObject(moniker)
-            return win32com.client.Dispatch(obj.QueryInterface(pythoncom.IID_IDispatch))
+            disp = rot.GetObject(moniker).QueryInterface(pythoncom.IID_IDispatch)
+            # win32com's Dispatch swallows COM errors from an Excel that is stuck or refusing calls and later
+            # reports them only as "AttributeError: <unknown>.Application". Ask once ourselves so the real
+            # HRESULT surfaces: busy/gone ones go through the usual wait-and-queue, anything else gets queued too.
+            try:
+                disp.GetIDsOfNames("Application")
+            except pythoncom.com_error as e:
+                if is_com_error(e, BUSY_HRESULTS | GONE_HRESULTS):
+                    raise
+                raise Unavailable(f"本机 Excel 里打开的总表没有响应（COM 错误 {e.hresult & 0xFFFFFFFF:#010x}），"
+                                  "Excel 可能卡住了，关掉 Excel 再打开就好") from None
+            return win32com.client.Dispatch(disp)
     return None
 
 

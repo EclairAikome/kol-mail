@@ -369,7 +369,10 @@ class ExcelGrid(Grid):
         import kol
         if not self.path.exists():
             raise UsageError(f"找不到总表：{self.path}")
-        self.wb = kol.find_open_workbook(self.path)
+        try:
+            self.wb = kol.find_open_workbook(self.path)
+        except kol.Unavailable as e:  # a stuck Excel: kol.py's own class, which run() here would not catch
+            raise Unavailable(str(e)) from None
         if self.wb is not None:
             app = self.wb.Application
             self.mode = "live" if (app.Visible or app.UserControl) else "orphan"

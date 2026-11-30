@@ -11690,12 +11690,12 @@ async def popo_sync_loop():
 #   list               {"items": [...], ...} for the page, passed on as it is.
 #   add --stdin        {"text"}: something jotted down in the page.
 #   act --stdin        {"id", "action", "arg"}: done, drop, snooze, help, confirm (asked whether it was done: not
-#                      yet), reopen, due, focus, unfocus.
+#                      yet), reopen, due, focus, unfocus, wrong (the reminder was wrong; arg says why).
 
 TODO_TICK = 60             # seconds between two looks at what is due
 TODO_WORK_EVERY = 600      # seconds between two rounds of the tool's own work
 TODO_WORK_TIMEOUT = 1500
-TODO_ACTIONS = {"done", "drop", "snooze", "help", "confirm", "reopen", "due", "focus", "unfocus"}
+TODO_ACTIONS = {"done", "drop", "snooze", "help", "confirm", "reopen", "due", "focus", "unfocus", "wrong"}
 todo_state: dict = {"badge": None, "error": None, "work_at": 0.0, "working": False, "again": False, "rerun": False}
 
 

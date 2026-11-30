@@ -213,6 +213,7 @@
     }
     const open = i.status === "open";
     const late = i.overdue_days > 0 && i.when === "due";
+    const tune = i.kind === "tune";  // a change the tool proposes to its own rules: hers to take or leave
     put(pane,
       el("h2", { text: i.title }),
       el("div", { class: "meta" },
@@ -224,7 +225,8 @@
         !open && el("span", { text: i.status === "done" ? `已了结 ${i.closed}` : `不用做 ${i.closed}` })),
       i.detail && el("div", { class: "why", text: i.detail }),
       open ? el("div", { class: "acts" },
-        el("button", { class: "act primary", type: "button", onclick: () => act(i.id, "done") }, i.owner === "me" ? "做完了" : "对方给了"),
+        el("button", { class: "act primary", type: "button", onclick: () => act(i.id, "done") },
+          tune ? "采纳" : i.owner === "me" ? "做完了" : "对方给了"),
         i.confidence !== "sure" &&
           el("button", { class: "act", type: "button", onclick: () => act(i.id, "confirm") }, "确实还没做"),
         el("button", { class: "act", type: "button", onclick: () => act(i.id, "snooze") }, "稍后"),
@@ -232,9 +234,14 @@
         el("button", { class: "act", type: "button", onclick: () => act(i.id, "snooze", "nextweek") }, "下周一"),
         i.prep_state !== "ready" && i.prep_state !== "wanted" &&
           el("button", { class: "act", type: "button", onclick: () => act(i.id, "help") }, i.owner === "me" ? "帮我备料" : "帮我起草跟进"),
-        el("button", { class: "act", type: "button", onclick: () => act(i.id, "drop") }, "不用做"))
+        el("button", { class: "act", type: "button", onclick: () => act(i.id, "drop") }, tune ? "不要" : "不用做"))
       : el("div", { class: "acts" },
         el("button", { class: "act", type: "button", onclick: () => act(i.id, "reopen") }, "其实还没完，重新挂上")),
+      // "提醒错了": why, for the weekly look back ("已经做了" also closes it)
+      open && !tune && el("div", { class: "acts" },
+        el("span", { class: "note", text: "提醒错了：" }),
+        ...["已经做了", "不该我做", "时机不对", "太烦", "料不能用"].map(r =>
+          el("button", { class: "act", type: "button", onclick: () => act(i.id, "wrong", r) }, r))),
       i.prep_state === "wanted" && el("div", { class: "note", text: "正在备料，备好了桌宠会说一声。" }),
       i.prep_state === "failed" && el("div", { class: "note err",
         text: (i.prep || "").startsWith("没备成") ? `${i.prep}。可以再点一次“帮我备料”。` : "这次没备成，可以再点一次“帮我备料”。" }),

@@ -10,8 +10,8 @@ touch, and she reacts to it depending on where (REACTIONS), with a line in a sma
 part map has no letter to aim at: a click anywhere opens KOL Mail, as before.
 
 Where the app has a to-do tool (settings "todo"), she also brings up one thing to do at a time: a bubble like a mail's
-with up to three buttons under it (done, later, help me). The answer goes back to the app (on_button). While something
-is due she carries a small tag with the count ("欠 3 件"); a click on it opens the 待办 view. A mail's bubble is never
+with up to three buttons under it (done, later, help me). The answer goes back to the app (on_button). She carries no standing count of what is due: a reminder
+pops up now and then (the to-do tool decides how often) and goes away again. A mail's bubble is never
 covered by a reminder: the reminder waits for it to go. An answer that never reaches the app (the client tries it a
 few times) brings the reminder back, saying it was not recorded.
 
@@ -66,7 +66,6 @@ class Bubble:
     reminder: bool = False  # from the to-do tool, not a mail
     todo: int = 0        # the to-do item a reminder is about (0 for a notice without one)
     buttons: tuple = ()  # (action, label) of each button under a reminder
-    tag: bool = False    # the small count of what is due, there for as long as something is
 
 
 class Brain:
@@ -94,7 +93,6 @@ class Brain:
         self.todo_wait: list[dict] = []     # reminders that came while a mail's bubble was up, oldest first
         self.todo_shown: dict | None = None  # the one whose bubble is up, should a mail push it aside
         self.todo_answered: dict[int, dict] = {}  # item -> the reminder answered last, until the answer is surely in
-        self.tag_off: int | None = None     # the count whose tag was closed with a right click
         self.drag_dir: str | None = None
         self.quit_reason: str | None = None
 
@@ -179,18 +177,6 @@ class Brain:
                               todo=item, buttons=buttons if item else (), reminder=True)
         self.todo_shown = e
 
-    def tag(self) -> Bubble | None:
-        """The count of what is due, while she is at work and nothing else is said."""
-        try:
-            due = int((self.todo or {}).get("due") or 0)
-        except (TypeError, ValueError):
-            due = 0
-        if due <= 0:
-            self.tag_off = None  # nothing due: the next count shows again, whatever was closed before
-        if due <= 0 or self.off_hours or self.settings.get("muted") or self.tag_off == due or not self.url:
-            return None
-        return Bubble(f"欠 {due} 件", "", "", self.url + "#todo", say=True, tag=True)
-
     def on_button(self, index: int) -> tuple | None:
         """A click on a reminder's button: ("act", item, action) for the app, or ("open", link) for the page."""
         t = self.now()
@@ -268,15 +254,9 @@ class Brain:
             self.said = None
             return None
         self.said = None
-        tag = self.tag()
-        if tag:  # the count: the list of what is due
-            self.last_activity = self.now()
-            return tag.link
         return None
 
     def dismiss_bubble(self):
-        if not (self.bubble_ or self.said) and self.tag():
-            self.tag_off = int(self.todo["due"])  # until the count changes
         self.bubble_ = None
         self.said = None
 
@@ -339,4 +319,4 @@ class Brain:
             self.on_todo(self.todo_wait.pop(0))
         if self.said and self.said.until <= t:
             self.said = None
-        return self.bubble_ or self.said or self.tag()
+        return self.bubble_ or self.said

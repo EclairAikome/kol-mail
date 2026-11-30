@@ -112,22 +112,15 @@ def test_a_reminder_waits_for_a_mail_s_bubble_and_gives_way_to_a_new_mail():
     assert up.title == "新邮件 · Bo" and up.more == 0 and not up.buttons
 
 
-def test_while_something_is_due_she_carries_the_count_and_it_opens_the_list():
+def test_she_never_carries_a_standing_count_of_what_is_due():
     b, clock, wall = make_brain()
-    poll(b, wall)
-    assert b.bubble() is None
     poll(b, wall, todo={"due": 3, "open": 9})
-    tag = b.bubble()
-    assert tag.tag and tag.title == "欠 3 件"
-    assert b.on_bubble_click() == "http://127.0.0.1:8765/#todo"
-    b.dismiss_bubble()  # a right click: gone until the count changes
     assert b.bubble() is None
-    poll(b, wall, todo={"due": 4, "open": 9})
-    assert b.bubble().title == "欠 4 件"
-    poll(b, wall, todo={"due": 4, "open": 9}, off_hours=True)
-    assert b.bubble() is None
-    poll(b, wall, todo={"due": 0, "open": 9})
-    assert b.bubble() is None
+    assert b.on_bubble_click() is None
+    poll(b, wall, events=[reminder(2, wall.t)], todo={"due": 3, "open": 9})
+    assert b.bubble().todo == 7
+    clock.t += brain.TODO_FOR + 1
+    assert b.bubble() is None  # the reminder went away and nothing stays up after it
 
 
 def test_muted_she_hops_for_a_reminder_but_shows_nothing():
@@ -288,22 +281,17 @@ def test_reminders_that_come_during_a_mail_s_bubble_are_shown_one_after_the_othe
     assert b.bubble().title == "收工小结"
 
 
-def test_a_count_closed_once_shows_again_after_nothing_was_due():
-    b, clock, wall = make_brain()
-    poll(b, wall, todo={"due": 3, "open": 3})
-    b.dismiss_bubble()
-    assert b.bubble() is None
-    poll(b, wall, todo={"due": 0, "open": 0})
-    assert b.bubble() is None
-    poll(b, wall, todo={"due": 3, "open": 3})
-    assert b.bubble().title == "欠 3 件"
-
-
 def test_an_odd_item_number_or_a_broken_body_is_refused_politely(tool, client):
     for odd in ("²", "9" * 30, -1, 1.5):
         assert client.post("/api/todo/act", json={"id": odd, "action": "done"}, headers=HEADERS).status_code == 400
     broken = client.post("/api/todo/act", content=b"{not json", headers={**HEADERS, "Content-Type": "application/json"})
     assert broken.status_code == 400 and tool.calls() == []
+
+
+def test_a_wrong_reminder_and_its_reason_go_to_the_tool(tool, client):
+    tool.answers(act={"status": "ok", "item": {"id": 7, "status": "open"}, "badge": {"due": 1, "open": 1}})
+    assert client.post("/api/todo/act", json={"id": 7, "action": "wrong", "arg": "太烦"}, headers=HEADERS).json()["ok"]
+    assert tool.calls()[-1] == ["act", ["--stdin"], {"action": "wrong", "arg": "太烦", "id": 7}]
 
 
 def test_hidden_characters_in_an_answer_s_argument_never_reach_the_tool(tool, client):

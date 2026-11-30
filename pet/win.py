@@ -1320,7 +1320,7 @@ class PetWindow:
                 return MA_NOACTIVATE
             if msg == WM_SETCURSOR:
                 b = self.brain.bubble()
-                SetCursor(self.arrow if b and b.say and not b.tag else self.hand)
+                SetCursor(self.arrow if b and b.say else self.hand)
                 return 1
             if msg == WM_LBUTTONUP:
                 # where in the bubble: the low and high words of lparam, signed

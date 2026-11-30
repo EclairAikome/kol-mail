@@ -317,7 +317,7 @@ class PetApp:
         w = self.bubble_win = tk.Toplevel(self.root)
         w.overrideredirect(True)
         frame = tk.Frame(w, bg=CREAM, highlightbackground=NAVY, highlightthickness=2, padx=12, pady=9,
-                         cursor="arrow" if b.say and not b.tag else "pointinghand")
+                         cursor="arrow" if b.say else "pointinghand")
         frame.pack()
         title = b.title + (f"（又来了 {b.more} 封）" if b.more else "")
         rows = ((title, NAVY, ("PingFang SC", 13, "bold" if not b.say else "normal")),
