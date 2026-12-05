@@ -102,3 +102,15 @@ def _no_butler_of_this_machine(monkeypatch):
     app = sys.modules.get("app")
     if app is not None:
         monkeypatch.setattr(app, "todo_found", {"at": -1e9, "path": None})
+
+
+@pytest.fixture(autouse=True)
+def _reports_as_on_a_colleagues_machine(monkeypatch):
+    """Automatic reports stay off on a CI runner and on a copy nobody used lately (autoreport.py). A test runs as a
+    colleague's copy in daily use, wherever it runs, unless it says otherwise: CI and GITHUB_ACTIONS are taken out
+    (child processes such as the installers inherit that) and the copy counts as used. Tests of those two rules put
+    them back themselves (tests/test_autoreport.py keeps the real used_recently as REAL_USED_RECENTLY)."""
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    import autoreport
+    monkeypatch.setattr(autoreport, "used_recently", lambda now=None: True)

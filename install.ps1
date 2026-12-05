@@ -46,8 +46,9 @@ function Warn($text) { Write-Host $text -ForegroundColor Yellow; Note $text }
 
 # 出了问题自动发到维护者的 POPO 反馈群（和页面上“反馈”按钮同一个机器人，消息里必须有 KOL Mail 这个关键词）：
 # 安装失败，以及装完了但 AI、邮箱用不了。地址来自 -Feedback，重装时也读旧设置里的，都没有就用版本自带的
-# （feedback_address.json，发版时写进去）。发不出去不影响安装。
+# （feedback_address.json，发版时写进去）。发不出去不影响安装。CI（GitHub Actions 等）上的安装是测试，不发。
 function Send-Problem($where, $message, $detail = "") {
+    if ("$env:GITHUB_ACTIONS" -eq "true" -or "$env:CI".Trim() -in @("1", "true", "yes")) { return }
     try {
         $url = $Feedback
         $settingsFile = Join-Path $Dir "app\data\settings.json"
@@ -758,6 +759,8 @@ try {
 } finally { Remove-Item $answersFile -ErrorAction SilentlyContinue }
 $autoreply = Join-Path $Data "autoreply.json"
 if (-not (Test-Path $autoreply)) { Copy-Item (Join-Path $App "autoreply.example.json") $autoreply }
+# 装好算有人在用：头两周出问题照样报，打开页面之前就崩也能报上来；CI 上装的标成 CI 的，永远不报（autoreport.installed）
+Run-Native { & $Py -I (Join-Path $App "autoreport.py") installed $App } | Out-Null
 
 if ($NoService) {
     Say "[7/8] [8/8] -NoService：不注册开机任务、不放桌面图标、不启动。程序装在 $App"

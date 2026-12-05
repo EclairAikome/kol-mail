@@ -3787,6 +3787,7 @@ async def handle_update(bot: mobile.Bot, u: dict):
             if not owner_chat() or (q.get("from") or {}).get("id") != owner_chat():
                 await bot.answer(q["id"], "没有权限")
                 return
+            autoreport.note_use()  # the owner at work on the phone
             await on_button(bot, q)
             return
         m = u.get("message") or {}
@@ -3802,6 +3803,7 @@ async def handle_update(bot: mobile.Bot, u: dict):
             return
         if chat.get("id") != owner_chat():
             return  # strangers get no answer at all
+        autoreport.note_use()
         if text.startswith("/start"):
             await bot.send(int(chat["id"]), mobile.help_text())
             return
@@ -7618,6 +7620,14 @@ def note_owner(path: str) -> None:
     global owner_active_at
     if path in OWNER_PATHS or path.startswith(OWNER_PREFIXES):
         owner_active_at = time.monotonic()
+
+
+def counts_as_use(path: str, method: str) -> bool:
+    """A request that means a person is using this copy, so its errors are worth reporting (autoreport.note_use):
+    what the owner does by hand, and any change sent from the page or the pet (signing in, setting things up,
+    retrying the AI check, answering a to-do). Only the page and the pet send POSTs, and the pet only on a click; a
+    copy nobody opens sends none."""
+    return method == "POST" or path in OWNER_PATHS or path.startswith(OWNER_PREFIXES)
 
 
 def backfill_plan(entries: list[tuple[str, dict]], stored: set[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -13481,6 +13491,10 @@ async def app(scope, receive, send):
         async def send_seen(message):
             if message["type"] == "http.response.start":
                 m.ok = message["status"] < 400  # a refusal or a mail error answered as JSON counts as failed
+                # use, once the guard let it in (403: another site or a forged request); a request that failed for
+                # the person is use too, and the very thing worth reporting
+                if message["status"] != 403 and counts_as_use(scope["path"], scope.get("method") or "GET"):
+                    autoreport.note_use()
             await send(message)
         await guard(scope, receive, send_seen, starlette_app)
 

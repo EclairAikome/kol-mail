@@ -68,9 +68,11 @@ die() { printf '\033[31m%s\033[0m\n' "$*" >&2; LAST_ERR="$*"; exit 1; }
 
 # 出了问题自动发到维护者的 POPO 反馈群（和页面上“反馈”按钮同一个机器人，消息里必须有 KOL Mail 这个关键词）：
 # 安装失败，以及装完了但 AI、邮箱用不了。地址来自 --feedback，重装时也读旧设置里的，都没有就用版本自带的
-# （feedback_address.json，发版时写进去）。发不出去不影响安装。
+# （feedback_address.json，发版时写进去）。发不出去不影响安装。CI（GitHub Actions 等）上的安装是测试，不发。
 report_problem() {  # report_problem "哪里" "错误"
     local url="$FEEDBACK" py="" text body version="${TAG:-?}" err="$2"
+    [ "${GITHUB_ACTIONS:-}" = "true" ] && return 0
+    case "$(printf '%s' "${CI:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes) return 0 ;; esac
     [ "${#err}" -gt 1500 ] && err="${err:0:1500}…"  # pip or a mail test can say a lot; the robot cuts long messages
     [ -z "$url" ] && [ -x "${PY:-}" ] && [ -f "${SETTINGS:-}" ] && url="$(old feedback.popo_webhook 2>/dev/null || true)"
     [ -z "$url" ] && [ -f "$APP/feedback_address.json" ] \
@@ -526,6 +528,8 @@ PYEOF
 "$PY" -I "$APP/tools/merge_settings.py" "$SETTINGS" "$ANSWERS" || die "写设置失败"
 chmod 600 "$SETTINGS"
 [ -f "$DATA/autoreply.json" ] || cp "$APP/autoreply.example.json" "$DATA/autoreply.json"
+# 装好算有人在用：头两周出问题照样报，打开页面之前就崩也能报上来；CI 上装的标成 CI 的，永远不报（autoreport.installed）
+"$PY" -I "$APP/autoreport.py" installed "$APP" || true
 
 # ---------------------------------------------------------------- 7. 后台服务
 say "[7/8] 注册开机自动启动…"

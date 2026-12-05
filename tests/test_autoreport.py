@@ -381,3 +381,195 @@ def test_the_mac_installer_reports_a_failed_install(robot, tmp_path):
     assert len(got) == 1, (r.stdout + r.stderr).decode("utf-8", "replace")[-3000:]
     [text] = got
     assert text.startswith("【KOL Mail 自动报错 · 安装失败 Mac】") and "卡在：[2/8]" in text and "macOS" in text
+
+
+# ---------------------------------------------------------------- only real use is reported (2026-12-05)
+
+REAL_USED_RECENTLY = autoreport.used_recently  # conftest makes every test's copy count as used; these tests do not
+
+
+@pytest.mark.parametrize("name, value", [("GITHUB_ACTIONS", "true"), ("CI", "true"), ("CI", "1")])
+def test_nothing_is_sent_from_a_ci_runner(monkeypatch, tmp_path, name, value):
+    """v1.2.0 put the robot's address in every copy, and the Mac CI's test installs flooded the group."""
+    out = []
+    monkeypatch.setattr(autoreport.urllib.request, "urlopen", lambda *a, **k: out.append(a))  # never reached
+    monkeypatch.delenv("KOL_DEV", raising=False)
+    monkeypatch.setenv(name, value)
+    autoreport.configure(HOOK, "1.2.1", tmp_path / "a.json")
+    assert not autoreport.enabled() and not autoreport.report("安装：邮箱没连通", "TLS failed", wait=True)
+    monkeypatch.delenv(name)
+    autoreport.configure(HOOK, "1.2.1", tmp_path / "a.json")
+    assert autoreport.enabled()
+    monkeypatch.setenv(name, value)  # set after the app configured itself: post() still refuses
+    assert autoreport.post("x") is False
+    assert out == []
+    autoreport.configure("", "?", None)
+
+
+def test_ci_is_read_from_the_usual_variables(monkeypatch):
+    for name in ("CI", "GITHUB_ACTIONS"):
+        monkeypatch.delenv(name, raising=False)
+    assert not autoreport.in_ci()
+    monkeypatch.setenv("CI", "false")
+    assert not autoreport.in_ci()
+    monkeypatch.setenv("CI", " TRUE ")
+    assert autoreport.in_ci()
+
+
+def test_a_copy_nobody_uses_reports_nothing_until_someone_does(monkeypatch, tmp_path):
+    monkeypatch.setattr(autoreport, "used_recently", REAL_USED_RECENTLY)
+    out = []
+    monkeypatch.setattr(autoreport, "post", lambda text, timeout=15: out.append(text) or True)
+    monkeypatch.delenv("KOL_DEV", raising=False)
+    state = tmp_path / "autoreport.json"
+    autoreport.configure(HOOK, "1.2.1", state)
+    assert not autoreport.report("状态 AI", "not logged in", wait=True)  # installed, never opened
+    now = autoreport.time.time()
+    autoreport.note_use(now)  # someone opened a mail
+    assert json.loads(state.read_text(encoding="utf-8"))["used_at"] == now
+    assert autoreport.report("状态 AI", "not logged in", wait=True)
+    later = now + autoreport.USE_WINDOW + 60
+    monkeypatch.setattr(autoreport.time, "time", lambda: later)
+    assert not autoreport.report("状态 AI", "another error", wait=True)  # left alone for two weeks
+    assert len(out) == 1
+    autoreport.configure("", "?", None)
+
+
+def test_use_is_written_at_most_once_an_hour_and_survives_a_restart(monkeypatch, tmp_path):
+    monkeypatch.setattr(autoreport, "used_recently", REAL_USED_RECENTLY)
+    monkeypatch.delenv("KOL_DEV", raising=False)
+    state = tmp_path / "autoreport.json"
+    autoreport.configure(HOOK, "1.2.1", state)
+    autoreport.note_use(1000.0)
+    autoreport.note_use(1000.0 + 60)  # every click: not every click writes the file
+    assert json.loads(state.read_text(encoding="utf-8"))["used_at"] == 1000.0
+    autoreport.note_use(1000.0 + autoreport.USE_NOTE_EVERY)
+    assert json.loads(state.read_text(encoding="utf-8"))["used_at"] == 1000.0 + autoreport.USE_NOTE_EVERY
+    autoreport.configure(HOOK, "1.2.1", state)  # the app restarted: what it knew is on disk
+    assert REAL_USED_RECENTLY(1000.0 + autoreport.USE_NOTE_EVERY + 5)
+    assert not REAL_USED_RECENTLY(1000.0 + autoreport.USE_NOTE_EVERY + autoreport.USE_WINDOW + 1)
+    autoreport.configure("", "?", None)
+
+
+def test_the_crash_reporter_stays_quiet_on_a_copy_nobody_used(monkeypatch, tmp_path):
+    monkeypatch.setattr(autoreport, "used_recently", REAL_USED_RECENTLY)
+    app = tmp_path / "app"
+    (app / "data").mkdir(parents=True)
+    (app / "data" / "settings.json").write_text(json.dumps({"feedback": {"popo_webhook": HOOK}}), encoding="utf-8")
+    log = tmp_path / "server.log"
+    log.write_text("ModuleNotFoundError: No module named 'uvicorn'\n", encoding="utf-8")
+    out = []
+    monkeypatch.setattr(autoreport, "post", lambda text, timeout=15: out.append(text) or True)
+    monkeypatch.delenv("KOL_DEV", raising=False)
+    assert not autoreport.report_exit(1, log, app) and out == []
+    (app / "data" / "autoreport.json").write_text(json.dumps({"used_at": autoreport.time.time()}), encoding="utf-8")
+    assert autoreport.report_exit(1, log, app) and len(out) == 1
+    autoreport.configure("", "?", None)
+
+
+def test_what_a_person_does_counts_as_use_and_the_page_polls_do_not():
+    import app
+    for path in ("/api/status", "/api/list", "/api/chat/list", "/api/accounts", "/api/setup", "/api/pet"):
+        assert not app.counts_as_use(path, "GET"), path
+    for path in ("/api/thread", "/api/search", "/api/reply/check"):
+        assert app.counts_as_use(path, "GET"), path
+    for path in ("/api/setup", "/api/accounts/add", "/api/accounts/password", "/api/ai/check", "/api/todo/act",
+                 "/api/sheet/save", "/api/feedback"):  # signing in, setting up, a to-do answered on the pet
+        assert app.counts_as_use(path, "POST"), path
+
+
+def test_only_requests_the_guard_lets_in_count_as_use(monkeypatch):
+    """Another site can make the browser send a request to 127.0.0.1; the guard refuses it, and it is no one's use."""
+    import app
+    from starlette.testclient import TestClient
+    used = []
+    monkeypatch.setattr(app.autoreport, "note_use", lambda now=None: used.append(1))
+    c = TestClient(app.app, base_url=f"http://127.0.0.1:{app.PORT}")
+    c.post("/api/feedback", json={"text": "x"}, headers={"origin": "https://evil.example.com"})
+    c.get("/api/thread?mailbox=INBOX&email_id=1")  # no X-KOL-Mail header: refused
+    assert used == []
+    c.get("/api/status", headers={"x-kol-mail": "1"})  # the page's own poll
+    assert used == []
+    c.post("/api/feedback", json={"text": ""}, headers={"x-kol-mail": "1", "origin": f"http://127.0.0.1:{app.PORT}"})
+    assert used == [1]  # let in, even though it was answered with an error
+
+
+def test_the_owner_on_the_phone_counts_as_use_and_a_stranger_does_not(monkeypatch):
+    import app
+    used = []
+    monkeypatch.setattr(app.autoreport, "note_use", lambda now=None: used.append(1))
+    monkeypatch.setattr(app, "owner_chat", lambda: 42)
+
+    async def nothing(*a, **k):
+        return None
+    monkeypatch.setattr(app, "on_button", nothing)
+    monkeypatch.setattr(app, "on_owner_text", nothing)
+
+    class Bot:
+        async def answer(self, *a, **k):
+            pass
+
+        async def send(self, *a, **k):
+            pass
+    asyncio.run(app.handle_update(Bot(), {"callback_query": {"id": "1", "from": {"id": 7}, "data": "x"}}))
+    asyncio.run(app.handle_update(Bot(), {"message": {"chat": {"id": 7, "type": "private"}, "text": "hi"}}))
+    assert used == []
+    asyncio.run(app.handle_update(Bot(), {"callback_query": {"id": "1", "from": {"id": 42}, "data": "x"}}))
+    asyncio.run(app.handle_update(Bot(), {"message": {"chat": {"id": 42, "type": "private"}, "text": "改短一点"}}))
+    assert used == [1, 1]
+
+
+def test_an_install_counts_as_use_and_a_ci_install_never_reports(monkeypatch, tmp_path):
+    """A fresh copy that crashes before anyone opens the page is still reported (report_exit); the app a CI runner
+    installs runs under launchd or the task scheduler without the runner's CI variables, so the mark is on disk."""
+    monkeypatch.setattr(autoreport, "used_recently", REAL_USED_RECENTLY)
+    monkeypatch.setattr(autoreport, "_cfg", {**autoreport._cfg})
+    app = tmp_path / "app"
+    (app / "data").mkdir(parents=True)
+    (app / "data" / "settings.json").write_text(json.dumps({"feedback": {"popo_webhook": HOOK}}), encoding="utf-8")
+    log = tmp_path / "server.log"
+    log.write_text("ModuleNotFoundError: No module named 'uvicorn'\n", encoding="utf-8")
+    out = []
+    monkeypatch.setattr(autoreport, "post", lambda text, timeout=15: out.append(text) or True)
+    monkeypatch.delenv("KOL_DEV", raising=False)
+    autoreport.installed(app)
+    assert autoreport.report_exit(1, log, app) and len(out) == 1
+    monkeypatch.setenv("CI", "true")
+    autoreport.installed(app)  # reinstalled on a CI runner
+    monkeypatch.delenv("CI")
+    (app / "data" / "autoreport.json").write_text(
+        json.dumps({**json.loads((app / "data" / "autoreport.json").read_text(encoding="utf-8")), "sent": {}}),
+        encoding="utf-8")
+    autoreport.note_use()  # CI's own requests to the app
+    assert not autoreport.report_exit(1, log, app) and len(out) == 1
+    autoreport.configure("", "?", None)
+
+
+def test_the_installers_mark_the_copy_as_installed():
+    """Both installers run autoreport.py installed <app dir> with the app's own Python once settings are written."""
+    ps = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
+    sh = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert '& $Py -I (Join-Path $App "autoreport.py") installed $App' in ps
+    assert '"$PY" -I "$APP/autoreport.py" installed "$APP" || true' in sh
+    assert ps.index("autoreport.py\") installed") < ps.index("if ($NoService)")
+    assert sh.index("autoreport.py\" installed") < sh.index("[7/8]", sh.index("merge_settings.py\" \"$SETTINGS\""))
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not shutil.which("powershell.exe"), reason="the Windows installer")
+def test_the_windows_installer_reports_nothing_on_a_ci_runner(robot, tmp_path):
+    url, got = robot
+    env = {**__import__("os").environ, "GITHUB_ACTIONS": "true"}
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "install.ps1"),
+                        "-Source", str(tmp_path / "no-such-folder"), "-Dir", str(tmp_path / "kol"), "-NoService",
+                        "-Feedback", url], capture_output=True, timeout=180, stdin=subprocess.DEVNULL, env=env)
+    assert r.returncode != 0 and got == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the Mac installer")
+def test_the_mac_installer_reports_nothing_on_a_ci_runner(robot, tmp_path):
+    url, got = robot
+    env = {**__import__("os").environ, "CI": "true"}
+    r = subprocess.run(["/bin/bash", str(ROOT / "install.sh"), "--source", str(tmp_path / "no-such-folder"), "--yes",
+                        "--dir", str(tmp_path / "kol"), "--no-open", "--feedback", url],
+                       capture_output=True, timeout=180, stdin=subprocess.DEVNULL, env=env)
+    assert r.returncode != 0 and got == []

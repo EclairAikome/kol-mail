@@ -18,6 +18,13 @@ data/autoreport.json, so a crash-and-restart loop does not resend either; an err
 robot took it, so one that met no network goes again next time. Secrets (tokens, webhooks, keys) are
 masked; nothing is sent from a dev copy (KOL_DEV=1) or when no webhook is configured. Sending never raises.
 
+Only real use is reported (the owner's rule of 2026-12-05, after v1.2.0 carried the robot's address in every copy):
+nothing goes out on a CI runner (GitHub Actions or any CI that sets CI=true: its installs test a mailbox that does
+not exist), and nothing from a copy nobody has used by hand in the last USE_WINDOW (installed and left alone, it
+would report its expired AI login and the like for ever). The app calls note_use() on what a person does in the
+page (open a mail, search, reply, send, sign in); the time is kept in data/autoreport.json, so the service runners'
+report_exit knows it too.
+
 Standard library only: the service runners use it when the app's own dependencies are what broke."""
 
 from __future__ import annotations
@@ -41,6 +48,14 @@ COOLDOWN = 6 * 3600   # seconds between two reports of the same error from one m
 PER_HOUR = 30         # reports one machine sends in an hour at most
 MAX_CHARS = 3800      # a POPO robot message is cut off somewhere above this
 LOG_LINES = 25        # last log lines in a report
+USE_WINDOW = 14 * 86400  # a copy not used by hand for this long sends no reports
+USE_NOTE_EVERY = 3600    # note_use writes the state file at most this often
+
+
+def in_ci() -> bool:
+    """A CI runner: GitHub Actions sets GITHUB_ACTIONS=true, it and most others CI=true."""
+    return (os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+            or os.environ.get("CI", "").strip().lower() in ("1", "true", "yes"))
 
 # What an error most likely means, first match wins; scope "mail" or "ai" hints are skipped for reports from the
 # other side (an AI "Authentication failed" is not a mailbox password). Checked against the error and the last
@@ -109,7 +124,8 @@ def configure(webhook: str, version: str, state_file: Path | None, *, body_key: 
     state file: a settings.json broken badly enough to crash the app can then still be reported (report_exit)."""
     _cfg.update(webhook=webhook or "", body_key=body_key or "message", version=version, state_file=state_file,
                 who=who, context=context,
-                enabled=bool(enabled and str(webhook or "").startswith("https://") and os.environ.get("KOL_DEV") != "1"))
+                enabled=bool(enabled and str(webhook or "").startswith("https://") and os.environ.get("KOL_DEV") != "1"
+                             and not in_ci()))
     if _cfg["enabled"]:
         with _lock:
             data = _load()
@@ -119,6 +135,45 @@ def configure(webhook: str, version: str, state_file: Path | None, *, body_key: 
 
 def enabled() -> bool:
     return _cfg["enabled"]
+
+
+_noted_use: dict[str, float] = {}  # state file -> when note_use last wrote it
+
+
+def note_use(now: float | None = None):
+    """A person did something in the page, on the pet or on the phone: reports may go out for the next USE_WINDOW.
+    Never raises."""
+    try:
+        now = time.time() if now is None else now
+        key = str(_cfg["state_file"] or "")
+        if not key or (key in _noted_use and abs(now - _noted_use[key]) < USE_NOTE_EVERY):
+            return
+        with _lock:
+            if _save({**_load(), "used_at": now}):
+                _noted_use[key] = now  # a write that failed is tried again on the next click
+    except Exception:  # noqa: BLE001  a page click must never fail because of this
+        pass
+
+
+def used_recently(now: float | None = None) -> bool:
+    """Someone used this copy within USE_WINDOW (a time ahead of the clock, set before it was turned back, counts),
+    and it was not installed by a CI runner (installed(): the app a CI installs runs under launchd or the task
+    scheduler, without the runner's CI variables)."""
+    now = time.time() if now is None else now
+    data = _load()
+    used = data.get("used_at")
+    return not data.get("ci") and isinstance(used, (int, float)) and now - used < USE_WINDOW
+
+
+def installed(app_dir: Path) -> None:
+    """The installers call this (python -I autoreport.py installed <app dir>) once the app is in place. Installing
+    is a person using it, so problems in the first USE_WINDOW are reported even before the page is opened (a fresh
+    copy that crashes at start); on a CI runner it marks the copy as CI's instead, for good."""
+    state = Path(app_dir) / "data" / "autoreport.json"
+    _cfg["state_file"] = state
+    with _lock:
+        data = _load()
+        _save({**data, "ci": True} if in_ci() else {**data, "used_at": time.time()})
 
 
 def note_log(line: str):
@@ -199,17 +254,18 @@ def _load() -> dict:
         return {}
 
 
-def _save(data: dict):
+def _save(data: dict) -> bool:
     path = _cfg["state_file"]
     if not path:
-        return
+        return False
     try:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(path).with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, path)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _claim(sig: str, now: float) -> bool:
@@ -240,6 +296,8 @@ def _settle(sig: str, now: float, delivered: bool):
 
 
 def post(text: str, timeout: float = 15) -> bool:
+    if in_ci():  # also when CI=true was set after configure
+        return False
     try:
         body = json.dumps({_cfg["body_key"]: text}, ensure_ascii=False).encode("utf-8", "replace")
         req = urllib.request.Request(_cfg["webhook"], data=body, method="POST",
@@ -271,11 +329,11 @@ def _run_worker():
 def report(where: str, error: str, detail: str = "", exc: BaseException | None = None, *, wait: bool = False,
            with_log: bool = True) -> bool:
     """Send one report in the background (wait=True: send now, for a process about to exit). False when it was not
-    sent: reporting off, already sent recently, the hourly limit reached, or (wait=True) the robot did not take it.
-    Never raises."""
+    sent: reporting off, nobody used this copy lately, already sent recently, the hourly limit reached, or
+    (wait=True) the robot did not take it. Never raises."""
     global _worker
     try:
-        if not _cfg["enabled"] or not error:
+        if not _cfg["enabled"] or not error or not used_recently():
             return False
         if exc is not None and not detail:
             detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
@@ -434,3 +492,5 @@ class StateWatcher:
 if __name__ == "__main__":  # python autoreport.py exited <exit code> <log file>   (the service runners)
     if len(sys.argv) == 4 and sys.argv[1] == "exited":
         report_exit(int(sys.argv[2]), Path(sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "installed":  # python autoreport.py installed <app dir>   (installers)
+        installed(Path(sys.argv[2]))
