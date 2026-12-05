@@ -308,7 +308,7 @@ def report_exit(code: int, log_file: Path, app_dir: Path = Path(__file__).resolv
     """For the service runners (service/run.ps1, run.sh) after the app exited with an error: a crash at startup,
     a dependency missing after an update, anything the app could not report itself. The error is the traceback's
     last line in the log, else the log's last line. Without a readable settings.json the webhook the app last ran
-    with (kept in data/autoreport.json) is used."""
+    with (kept in data/autoreport.json) is used, else the one the release carries (feedback_address.json)."""
     state_file = app_dir / "data" / "autoreport.json"
     try:
         settings = json.loads((app_dir / "data" / "settings.json").read_text(encoding="utf-8-sig"))
@@ -326,7 +326,14 @@ def report_exit(code: int, log_file: Path, app_dir: Path = Path(__file__).resolv
     except OSError:
         version = "?"
     who = " ".join(x for x in (ident.get("name") or "", f"<{mail['address']}>" if mail.get("address") else "") if x)
-    configure(fb.get("popo_webhook") or saved.get("webhook") or "", version, state_file,
+    # The address a release carries (feedback_address.json, see feedback.py), read here directly: the runners start
+    # this file with python -I, where the app's other modules cannot be imported.
+    try:
+        shipped = json.loads((app_dir / "feedback_address.json").read_text(encoding="utf-8-sig")).get("popo_webhook")
+    except (OSError, ValueError, AttributeError):
+        shipped = ""
+    shipped = shipped.strip() if isinstance(shipped, str) and shipped.strip().startswith("https://") else ""
+    configure(fb.get("popo_webhook") or saved.get("webhook") or shipped, version, state_file,
               body_key=fb.get("body_key") or saved.get("body_key") or "message", who=who or saved.get("who") or "")
     try:
         lines = Path(log_file).read_text(encoding="utf-8", errors="replace").splitlines()[-200:]

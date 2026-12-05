@@ -67,11 +67,14 @@ warn() { printf '\033[33m%s\033[0m\n' "$*"; note "$*"; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; LAST_ERR="$*"; exit 1; }
 
 # 出了问题自动发到维护者的 POPO 反馈群（和页面上“反馈”按钮同一个机器人，消息里必须有 KOL Mail 这个关键词）：
-# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 --feedback，重装时也读旧设置里的。发不出去不影响安装。
+# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 --feedback，重装时也读旧设置里的，都没有就用版本自带的
+# （feedback_address.json，发版时写进去）。发不出去不影响安装。
 report_problem() {  # report_problem "哪里" "错误"
     local url="$FEEDBACK" py="" text body version="${TAG:-?}" err="$2"
     [ "${#err}" -gt 1500 ] && err="${err:0:1500}…"  # pip or a mail test can say a lot; the robot cuts long messages
     [ -z "$url" ] && [ -x "${PY:-}" ] && [ -f "${SETTINGS:-}" ] && url="$(old feedback.popo_webhook 2>/dev/null || true)"
+    [ -z "$url" ] && [ -f "$APP/feedback_address.json" ] \
+        && url="$(sed -n 's/.*"popo_webhook": *"\([^"]*\)".*/\1/p' "$APP/feedback_address.json" 2>/dev/null | head -n 1)"
     case "$url" in https://*|http://127.0.0.1:*) ;; *) return 0 ;; esac  # loopback: the tests' stand-in
     [ -n "${SRC:-}" ] && [ -f "$SRC/VERSION" ] && version="$(cat "$SRC/VERSION")"
     text="$(printf '【KOL Mail 自动报错 · %s】\n错误：%s\n卡在：%s\n环境：macOS %s (%s) · Python %s · AI %s · 邮箱 %s · %s\n最近输出：\n%s\n\n(版本 %s)' \

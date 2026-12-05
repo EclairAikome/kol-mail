@@ -878,6 +878,18 @@ class Fetched:
     refusal: str | None = None
 
 
+class OurOwn(Exception):
+    """A fetch found the file is one of our own (a signature picture quoted back): dropped without a word."""
+
+
+OURS_MARK = "\x00our-own"  # kept under an entry's key once its file was found to be ours: never fetched again
+
+
+def entry_key(key: str) -> str:
+    """Where the reading of a FileEntry with this key is kept."""
+    return f"entry:{READ_POLICY}:{key}"
+
+
 @dataclass
 class FileEntry:
     source: str
@@ -921,6 +933,8 @@ class Gatherer:
             async with sem:
                 try:
                     out[index] = await asyncio.wait_for(start(), ITEM_TIMEOUT)
+                except OurOwn:  # our own picture quoted back: not theirs, nothing to tell the owner
+                    out[index] = None
                 except Unreadable as e:
                     out[index] = material(source, what, UNREAD, reason=str(e))
                 except asyncio.TimeoutError:
@@ -979,14 +993,21 @@ class Gatherer:
         finally:
             for c in clients:
                 await c.aclose()
-        return out
+        return [m for m in out if m is not None]
 
     async def read_file(self, f: FileEntry, what: str) -> dict:
-        key = f"entry:{READ_POLICY}:{f.key}" if f.key else ""
+        key = entry_key(f.key) if f.key else ""
         kept = self.cache.get(key) if key else None
+        if kept == OURS_MARK:
+            raise OurOwn(f.name)
         if kept is not None:
             return material(f.source, what, READ, kept)
-        got = await f.fetch()
+        try:
+            got = await f.fetch()
+        except OurOwn:
+            if key:
+                self.cache.put(key, OURS_MARK)
+            raise
         if got.refusal:
             raise Unreadable(f"没通过安全检查：{got.refusal}")
         if got.text is not None:

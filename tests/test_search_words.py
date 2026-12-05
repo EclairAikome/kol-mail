@@ -181,3 +181,13 @@ def test_header_hits_come_before_newer_body_hits(mailbox):
     got = search("Manager", "local")
     # 2 has it in the subject; 1 and 3 only in the signature (4's body is not cached: not a local hit)
     assert [e["email_id"] for e in got["emails"]] == ["2", "1", "3"]
+
+
+
+def test_find_says_where_the_query_matches_by_the_same_rule():
+    import searchmatch
+    text = "Jordan\nMarketing Manager | LootBar\nWe play Arknights every week"
+    assert searchmatch.find("Ark", text) == text.index("Arknights")  # never inside "Marketing"
+    assert searchmatch.find("报价", "这是报价单") == 2
+    assert searchmatch.find("rate card", "our rate\ncard here") == 4
+    assert searchmatch.find("zzz", text) == -1

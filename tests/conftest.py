@@ -48,6 +48,29 @@ def _every_scan_is_the_first(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_mail_store_unless_asked(monkeypatch):
+    """The local mail store (v1.2) is off in a test unless the test opens one of its own: a body kept by one test
+    must never be served to another."""
+    import sys
+    app = sys.modules.get("app")
+    if app is not None and hasattr(app, "MAILSTORE"):
+        monkeypatch.setattr(app, "MAILSTORE", False)
+        monkeypatch.setattr(app, "STORE", None)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_paragraph_translated_before(monkeypatch):
+    """The side-by-side keeps verified paragraphs for the next version of a draft (v1.2): a test's draft starts with
+    none, whatever the tests before it translated."""
+    import sys
+    app = sys.modules.get("app")
+    if app is not None and hasattr(app, "paragraph_zh"):
+        monkeypatch.setattr(app, "paragraph_zh", app.collections.OrderedDict())
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_lookups_from_tests(monkeypatch):
     """Finding a mailbox's servers (mailfind.py) asks DNS, the web and the servers themselves. Never from a test:
     here nothing is found, and a test that needs an answer sets its own."""

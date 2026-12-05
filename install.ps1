@@ -45,7 +45,8 @@ function Say($text) {
 function Warn($text) { Write-Host $text -ForegroundColor Yellow; Note $text }
 
 # 出了问题自动发到维护者的 POPO 反馈群（和页面上“反馈”按钮同一个机器人，消息里必须有 KOL Mail 这个关键词）：
-# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 -Feedback，重装时也读旧设置里的。发不出去不影响安装。
+# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 -Feedback，重装时也读旧设置里的，都没有就用版本自带的
+# （feedback_address.json，发版时写进去）。发不出去不影响安装。
 function Send-Problem($where, $message, $detail = "") {
     try {
         $url = $Feedback
@@ -53,6 +54,11 @@ function Send-Problem($where, $message, $detail = "") {
         if (-not $url -and (Test-Path $settingsFile)) {
             $s = Get-Content -Raw -Encoding UTF8 $settingsFile | ConvertFrom-Json
             if ((Has $s "feedback") -and (Has $s.feedback "popo_webhook")) { $url = "$($s.feedback.popo_webhook)" }
+        }
+        $shippedFile = Join-Path $Dir "app\feedback_address.json"
+        if (-not $url -and (Test-Path $shippedFile)) {
+            $f = Get-Content -Raw -Encoding UTF8 $shippedFile | ConvertFrom-Json
+            if (Has $f "popo_webhook") { $url = "$($f.popo_webhook)" }
         }
         if ("$url" -notmatch '^(https://|http://127\.0\.0\.1[:/])') { return }  # loopback: the tests' stand-in
         # pip or a mail test can say a lot, and the robot cuts long messages off
@@ -741,8 +747,8 @@ if ($Repo) { $answers.update.repo = $Repo }
 if ($Mirror) { $answers.update.mirror = $Mirror }
 if ($GoogleClientId) { $answers.google = [ordered]@{ client_id = $GoogleClientId; client_secret = $GoogleClientSecret } }
 if ($Feedback) { $answers.feedback.popo_webhook = $Feedback }
-elseif (-not ((Has $old "feedback") -and (Has $old.feedback "popo_webhook"))) {
-    Warn "  安装命令里没有反馈地址（-Feedback），页面右下角的“反馈”按钮会是灰的。需要的话问维护者要完整的安装命令。"
+elseif (-not ((Has $old "feedback") -and (Has $old.feedback "popo_webhook")) -and -not (Test-Path (Join-Path $App "feedback_address.json"))) {
+    Warn "  安装命令里没有反馈地址（-Feedback），这个版本也没自带。页面上的“反馈”照样能写，会先存在本机，有了地址再自动发出。"
 }
 $answersFile = Join-Path $env:TEMP ("kolmail-answers-" + [guid]::NewGuid().ToString("N") + ".json")
 try {

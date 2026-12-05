@@ -5,6 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pytest  # noqa: E402
+
 import llm  # noqa: E402
 
 LISTING = """openai/gpt-5.6-terra
@@ -15,8 +17,11 @@ anthropic/claude-sonnet-4
 
 
 def test_codemaker_defaults_to_the_gpt_models():
-    assert llm.Settings(backend="codemaker").models == {"translate": "gpt-5.6-terra", "draft": "gpt-6.1-sol"}
-    assert llm.Settings(backend="claude").models == {"translate": "claude-sonnet-5-5", "draft": "claude-opus-5-5"}
+    # summary (v1.2): Sonnet on Claude, the translate role's model on CodeMaker
+    assert llm.Settings(backend="codemaker").models == {"translate": "gpt-5.6-terra", "draft": "gpt-6.1-sol",
+                                                        "summary": "gpt-5.6-terra"}
+    assert llm.Settings(backend="claude").models == {"translate": "claude-sonnet-5-5", "draft": "claude-opus-5-5",
+                                                     "summary": "claude-sonnet-5-5"}
 
 
 def test_model_names_match_loosely_and_prefer_codemakers_own_provider():
@@ -160,3 +165,186 @@ def test_old_codemaker_crash_with_a_stack_trace_after_it_still_says_to_upgrade(t
         assert "codemaker upgrade" in str(e)
     else:
         raise AssertionError("a crash must raise")
+
+
+def _fake_claude(monkeypatch, out: bytes):
+    class Proc:
+        returncode = 0
+
+        async def communicate(self, data):
+            return out, b""
+
+        def kill(self):
+            pass
+
+    async def fake_exec(*args, **kw):
+        return Proc()
+
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+
+
+def test_every_call_is_timed_and_its_usage_line_says_how_long(tmp_path, monkeypatch):
+    """Phase 0 of v1.2: each AI call's duration goes to timing.jsonl (kind, backend and role only) and to its
+    llm_usage.jsonl line, so the drafting steps can be measured before and after."""
+    import asyncio
+    import json
+    import timing
+    monkeypatch.setattr(timing, "LOG", tmp_path / "timing.jsonl")
+    monkeypatch.setattr(llm, "USAGE_LOG", tmp_path / "llm_usage.jsonl")
+    answer = {"structured_output": {"ok": "secret text"}, "usage": {"input_tokens": 5, "output_tokens": 2}}
+    _fake_claude(monkeypatch, json.dumps(answer).encode())
+    settings = llm.Settings(backend="claude", claude_bin=__file__, workdir=tmp_path)
+    schema = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
+    asyncio.run(llm.complete(settings, "S", "mail text", schema, "draft", 30, kind="draft"))
+    [t] = [json.loads(x) for x in (tmp_path / "timing.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert t["kind"] == "llm" and t["name"] == "draft" and t["tag"] == "claude:draft" and t["ok"] is True
+    assert "secret" not in json.dumps(t) and "mail" not in json.dumps(t)
+    [u] = [json.loads(x) for x in (tmp_path / "llm_usage.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert isinstance(u["seconds"], float)
+
+
+def test_a_failed_call_is_timed_as_failed(tmp_path, monkeypatch):
+    import pytest
+    import asyncio
+    import json
+    import timing
+    monkeypatch.setattr(timing, "LOG", tmp_path / "timing.jsonl")
+    _fake_claude(monkeypatch, b"not json")
+    settings = llm.Settings(backend="claude", claude_bin=__file__, workdir=tmp_path)
+    with pytest.raises(llm.LLMError):
+        asyncio.run(llm.complete(settings, "S", "x", {"type": "object"}, "translate", 30, kind="translate"))
+    [t] = [json.loads(x) for x in (tmp_path / "timing.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert t["ok"] is False and t["tag"] == "claude:translate"
+
+
+def _recording_exec(monkeypatch, help_out: bytes, run_out: bytes, run_fail_with_variant: bytes | None = None):
+    """create_subprocess_exec that answers --help with help_out and a run with run_out; returns the argv list."""
+    seen = []
+
+    class Proc:
+        returncode = 0
+
+        def __init__(self, out):
+            self.out = out
+
+        async def communicate(self, data):
+            return self.out, b""
+
+        def kill(self):
+            pass
+
+    async def fake_exec(*args, cwd=None, env=None, **kw):
+        seen.append(list(args))
+        if "--help" in args:
+            return Proc(help_out)
+        if run_fail_with_variant is not None and "--variant" in args:
+            return Proc(run_fail_with_variant)
+        return Proc(run_out)
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(llm, "_help", {})
+    monkeypatch.setattr(llm, "_no_variant", set())
+    return seen
+
+
+SCHEMA_OK = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
+CLAUDE_OK = b'{"structured_output": {"ok": "ok"}}'
+CM_OK = b'{"type":"text","sessionID":"s1","part":{"text":"{\\"ok\\": \\"ok\\"}"}}\n'
+
+
+def test_claude_gets_effort_only_when_its_help_lists_it(tmp_path, monkeypatch):
+    import asyncio
+    seen = _recording_exec(monkeypatch, b"  --effort <level>  Effort level", CLAUDE_OK)
+    s = llm.Settings(backend="claude", claude_bin=__file__, workdir=tmp_path)
+    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "summary", 30, effort="medium"))
+    run = [a for a in seen if "--help" not in a][-1]
+    assert run[run.index("--effort") + 1] == "medium" and run[run.index("--model") + 1] == "claude-sonnet-5-5"
+    seen = _recording_exec(monkeypatch, b"usage: claude [options]", CLAUDE_OK)  # an older Claude Code
+    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "summary", 30, effort="medium"))
+    assert all("--effort" not in a for a in seen)
+    seen = _recording_exec(monkeypatch, b"--effort", CLAUDE_OK)
+    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "draft", 30))  # no effort asked: no --help either
+    assert all("--help" not in a and "--effort" not in a for a in seen)
+
+
+def test_codemaker_gets_a_variant_only_when_run_help_lists_it(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"gpt-5.6-terra": "codemaker/gpt-5.6-terra"})
+    s = llm.Settings(backend="codemaker", codemaker_bin=__file__, workdir=tmp_path)
+    seen = _recording_exec(monkeypatch, b"  --variant  model variant", CM_OK)
+    assert asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low")) == {"ok": "ok"}
+    run = [a for a in seen if a[1:2] == ["run"] and "--help" not in a][-1]
+    assert run[run.index("--variant") + 1] == "low"
+    seen = _recording_exec(monkeypatch, b"  --model  the model", CM_OK)  # a CodeMaker without variants
+    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low"))
+    assert all("--variant" not in a for a in seen)
+
+
+def test_a_codemaker_model_without_that_variant_runs_again_without_it(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"gpt-5.6-terra": "codemaker/gpt-5.6-terra"})
+    s = llm.Settings(backend="codemaker", codemaker_bin=__file__, workdir=tmp_path)
+    refusal = b'{"type":"error","error":{"message":"variant low is not available for this model"}}\n'
+    seen = _recording_exec(monkeypatch, b"--variant", CM_OK, run_fail_with_variant=refusal)
+    assert asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low")) == {"ok": "ok"}
+    runs = [a for a in seen if a[1:2] == ["run"] and "--help" not in a]
+    assert ["--variant" in a for a in runs] == [True, False]
+    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low"))
+    assert "--variant" not in [a for a in seen if a[1:2] == ["run"] and "--help" not in a][-1]
+
+
+def test_the_summary_role_needs_no_entry_in_an_older_settings_file():
+    old = {"translate": "claude-sonnet-5-5", "draft": "claude-opus-5-5"}
+    assert llm.Settings(backend="claude", models=old).models["summary"] == "claude-sonnet-5-5"
+    cm = llm.Settings(backend="codemaker", models={"translate": "my-fast-model"})
+    assert cm.models["summary"] == "my-fast-model"  # CodeMaker: the translate role's model
+    assert llm.ROLES == ("translate", "draft")  # what the installer's AI check tries is unchanged
+
+
+def test_a_failed_help_probe_is_asked_again_and_simultaneous_calls_share_one(tmp_path, monkeypatch):
+    import asyncio
+    probes = []
+
+    class Proc:
+        returncode = 0
+
+        def __init__(self, out):
+            self.out = out
+
+        async def communicate(self, data):
+            await asyncio.sleep(0.01)
+            return self.out, b""
+
+        def kill(self):
+            pass
+
+    async def fake_exec(*args, **kw):
+        probes.append(args)
+        if len(probes) == 1:
+            raise OSError("busy")
+        return Proc(b"--effort")
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(llm, "_help", {})
+    monkeypatch.setattr(llm, "_help_locks", {})
+    assert asyncio.run(llm.help_text("claude")) == ""  # failed: not remembered
+
+    async def both():
+        return await asyncio.gather(llm.help_text("claude"), llm.help_text("claude"))
+    assert asyncio.run(both()) == ["--effort", "--effort"]
+    assert len(probes) == 2
+
+
+def test_a_codemaker_error_that_has_nothing_to_do_with_the_variant_still_comes_through(tmp_path, monkeypatch):
+    """Tried once more without the variant; failing again, the CLI's own error (a logout) is what the caller gets,
+    and the variant is not turned off for it."""
+    import asyncio
+    monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"gpt-5.6-terra": "codemaker/gpt-5.6-terra"})
+    s = llm.Settings(backend="codemaker", codemaker_bin=__file__, workdir=tmp_path)
+    logout = b'{"type":"error","error":{"message":"not logged in, run codemaker auth login"}}\n'
+    seen = _recording_exec(monkeypatch, b"--variant", logout)
+    with pytest.raises(llm.LLMUnavailable):
+        asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low"))
+    runs = [a for a in seen if a[1:2] == ["run"] and "--help" not in a]
+    assert ["--variant" in a for a in runs] == [True, False] and not llm._no_variant

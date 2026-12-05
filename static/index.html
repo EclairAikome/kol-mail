@@ -100,6 +100,13 @@
   .row .from { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row .subj, .row .zh { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row .zh { color: var(--muted); font-size: 13px; }
+  .row .snippet { font-size: 12px; opacity: .85; }  /* a search hit in the body: the words around it */
+  .summary { margin: 8px 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .summary .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .summary .head b { font-size: 13px; } .summary .note { font-size: 12px; }
+  .summary .now { margin: 6px 0; } .summary ul { margin: 4px 0 4px 18px; padding: 0; }
+  .summary li .d { color: var(--muted); font-size: 12px; margin-left: 4px; }
+  .summary details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
   .row.unread { background: var(--row-unread); }
   .row.unread .from, .row.unread .subj { font-weight: 700; }
   .row.unread .from::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 6px; vertical-align: 1px; }
@@ -197,8 +204,7 @@
   .pairsbar { display: flex; gap: 8px; align-items: center; margin: 8px 0 4px; }
   .pairsbar label { margin: 0 !important; }
   .stale { color: var(--warn); font-size: 13px; }
-  /* above whatever a browser extension lays over the page; placeFeedback() lifts it out from under the taskbar */
-  #fbBtn { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; border-radius: 18px; padding: 7px 16px; box-shadow: 0 2px 8px rgba(0,0,0,.18); }
+  #fbLogin { margin-top: 14px; }
   /* flags */
   .row .flag { cursor: pointer; color: var(--line); margin-left: 6px; font-size: 13px; line-height: 1; }
   .row:hover .flag { color: var(--muted); }
@@ -266,7 +272,7 @@
   #setupSheet input[type=text], #setupSheet input[type=number], #setupSheet select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
   #sheetPath { flex: 1; min-width: 240px; }
   #sheetPopoRow[hidden], #sheetGoogleRow[hidden], #sheetGoogleLink[hidden] { display: none; }
-  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 0 0 10px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--line); margin: 0 0 10px; }
   .tabs button { border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: none; color: var(--muted); padding: 6px 12px; cursor: pointer; font: inherit; }
   .tabs button:hover { color: var(--text); }
   .tabs button[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
@@ -322,7 +328,7 @@
   #loginView { position: fixed; inset: 0; z-index: 30; display: flex; padding: 24px; overflow: auto; background: var(--bg); }
   :root[data-wall] #loginView { background: transparent; }
   #loginView[hidden] { display: none; }
-  body.login header, body.login main, body.login #fbBtn { display: none; }
+  body.login header, body.login main { display: none; }
   #loginForm { margin: auto; width: min(440px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px 30px 20px; box-shadow: 0 18px 50px rgba(0,0,0,.14); }
   #loginForm h1 { font-size: 24px; margin: 0 0 6px; color: var(--accent); letter-spacing: .3px; }
   #loginForm .lead { margin: 0 0 12px; }
@@ -502,7 +508,6 @@
   #attPreview .pvnav:hover { background: rgba(255, 255, 255, .24); }
   #attPreview .pvnav[data-a="prev"] { left: 14px; } #attPreview .pvnav[data-a="next"] { right: 14px; }
   #attPreview .pvnav[hidden] { display: none; }
-  body.previewing #fbBtn { display: none; }
   .forwarding [data-f="replybox"] { display: none !important; }
   .row { user-select: none; }
   .row .pick:focus-visible { opacity: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -547,7 +552,6 @@
     nav button .n { float: none; margin-left: 4px; }
     .compose .grid2, .reply .rcpt { grid-template-columns: 48px minmax(0, 1fr); }
     table.pairs td { padding: 5px 6px; }
-    #fbBtn { padding: 5px 12px; }
   }
   @media (max-width: 560px) {
     header h1 { display: none; }
@@ -594,6 +598,7 @@ try {
   <span class="note" id="version" role="button" tabindex="0" title="点一下马上检查更新"></span>
   <button class="act" id="pbBtn" type="button" title="手册更新、手册变更记录（撤销、批准）">手册</button>
   <button class="act" id="setupBtn" type="button" title="签名、谈判方式和 KOL 总表">设置</button>
+  <button class="act" id="fbBtn" type="button" title="匿名反馈给维护者：问题、建议都可以">反馈</button>
 </header>
 <dialog id="mobileDlg" class="small">
   <h3>下班时间：AI 起草，手机审批</h3>
@@ -621,6 +626,7 @@ try {
     <button type="button" role="tab" id="tabMail" data-tab="setupMail" aria-controls="setupMail" aria-selected="false">邮件格式</button>
     <button type="button" role="tab" id="tabSheet" data-tab="setupSheet" aria-controls="setupSheet" aria-selected="false">KOL 总表</button>
     <button type="button" role="tab" id="tabChat" data-tab="setupChat" aria-controls="setupChat" aria-selected="false">私信渠道</button>
+    <button type="button" role="tab" id="tabFeedback" data-tab="setupFeedback" aria-controls="setupFeedback" aria-selected="false">反馈</button>
   </div>
   <section id="setupMain" role="tabpanel" aria-labelledby="tabMain">
   <p class="note">第一次使用先填这两项，以后随时在右上角“设置”里改，保存后立刻生效。</p>
@@ -682,6 +688,14 @@ try {
     <button class="act" id="sheetUnlink" type="button">断开</button>
     <button class="act" id="sheetClose" type="button">关闭</button></div>
   <div class="note" id="sheetNote"></div>
+  </section>
+  <section id="setupFeedback" role="tabpanel" aria-labelledby="tabFeedback" hidden>
+  <p class="note">“反馈”按钮和自动报错发到维护者 POPO 群机器人的地址。一般不用填：新版本会自带地址。维护者给了新地址时贴在这里，留空就用版本自带的。</p>
+  <div class="note" id="fbAddrState"></div>
+  <div class="row2"><input type="text" id="fbAddr" maxlength="500" autocomplete="off" spellcheck="false" placeholder="https:// 开头的 POPO 机器人地址">
+    <button class="act primary" id="fbAddrSave" type="button">保存</button>
+    <button class="act" id="fbAddrClose" type="button">关闭</button></div>
+  <div class="note" id="fbAddrNote"></div>
   </section>
   <section id="setupChat" class="chat-setup" role="tabpanel" aria-labelledby="tabChat" hidden>
   <p class="note">Telegram 和 Discord 上的 KOL 私信接进 KOL Mail 以后，在页头“私信”里看中文、按手册起草，关联了总表的会话每条消息都会记进总表。</p>
@@ -765,7 +779,8 @@ try {
 </dialog>
 <dialog id="fbDlg" class="small">
   <h3>匿名反馈</h3>
-  <p class="note">直接发到维护者的 POPO，不带你的名字、邮箱和电脑信息。一小时最多 5 条。</p>
+  <p class="note">直接发到维护者的 POPO，不带你的名字、邮箱和电脑信息。一小时最多 5 条。暂时发不出去的会存在本机，之后自动补发。</p>
+  <p class="note" id="fbState" hidden></p>
   <div class="row2">
     <label><input type="radio" name="fbkind" value="bug" checked> 问题</label>
     <label><input type="radio" name="fbkind" value="idea"> 建议</label>
@@ -805,7 +820,6 @@ try {
 </dialog>
 <div id="folderMenu" role="menu" hidden></div>
 <div id="toast" role="status" hidden></div>
-<button class="act" id="fbBtn" type="button">反馈</button>
 <div id="loginView" hidden>
   <form id="loginForm" novalidate>
     <h1>KOL Mail</h1>
@@ -829,6 +843,7 @@ try {
     <p class="note hintline">163、126、QQ 邮箱先在网页版“设置”里开通 IMAP/SMTP，再填那里生成的<b>授权码</b>，不是登录密码；Gmail 用应用专用密码。密码只存在这台电脑的系统凭据管理器（Mac 上是钥匙串）里。</p>
     <button class="act primary" id="loginBtn" type="submit">登录</button>
     <p class="note" id="loginNote" role="status"></p>
+    <button class="act" id="fbLogin" type="button">登录遇到问题？反馈给维护者</button>
   </form>
 </div>
 <main>
@@ -893,6 +908,7 @@ try {
     <button class="act primary" data-f="notJunkBtn" type="button" hidden>不是垃圾邮件，放回收件箱</button>
   </div>
   <div class="meta" data-f="threadmeta"></div>
+  <div class="summary" data-f="summary" hidden></div>
   <div class="channels" data-f="channels"></div>
   <div data-f="msgs"></div>
   <div class="reply" data-f="replybox">
@@ -904,16 +920,12 @@ try {
       <label>抄送</label><input type="text" data-f="rcc" placeholder="可以不填" autocomplete="off">
       <label>密送</label><input type="text" data-f="rbcc" placeholder="可以不填；其他收件人看不到密送的人" autocomplete="off">
     </div>
-    <textarea data-f="notes" placeholder="可以留空直接点“按手册起草”，AI 会先给出 2 到 3 种回复策略让你选；也可以先写几句要点（如“接受 120 美元一条，要求两条打包”）。写好完整的中文回复的话，点“翻译我写的中文”。"></textarea>
+    <textarea data-f="notes" placeholder="什么都不写，直接点“一键生成回复”，AI 读完往来按手册定最好的回法并写好；想自己定方向，写几句思路（如“压到 100 刀一条，两条打包，强调长期合作”）再点“按我的思路起草”；写好了完整的中文回复，点“翻译我写的中文”（直译，不对照手册）。"></textarea>
     <div class="btns">
-      <button class="act primary" data-f="draftBtn">按手册起草</button>
+      <button class="act primary" data-f="quickBtn">一键生成回复</button>
+      <button class="act" data-f="draftBtn">按我的思路起草</button>
       <button class="act" data-f="transBtn">翻译我写的中文</button>
       <span class="note" data-f="draftNote"></span>
-    </div>
-    <div class="strategies" data-f="strategies">
-      <label class="note">对方是个什么样的人</label><div class="hint situation" data-f="person"></div>
-      <label class="note">局面分析</label><div class="hint situation" data-f="situation"></div>
-      <div class="opts" data-f="opts"></div>
     </div>
     <div class="draft" data-f="draft">
       <label>主题</label><input type="text" data-f="rsubject">
@@ -1027,6 +1039,7 @@ async function loadStatus() {
   try {
     const asked = st.account;  // an answer that arrives after a switch must not switch back
     const s = await api("/api/status");
+    st.feedbackReady = !!s.feedback_ready;
     if (s.login_needed) { showLogin(s.login || {}); return; }
     if (asked !== st.account) return;
     st.valveOn = !!s.valve_on; st.valveUnseen = s.valve_unseen || 0;
@@ -1060,10 +1073,7 @@ async function loadStatus() {
     }
     if (s.setup_needed && !st.setupOffered && !setupSnoozed()) { st.setupOffered = true; openSetup().catch(showError); }
     if (needMap && !s.setup_needed && !st.sheetOffered && !$("#setupDlg").open) { st.sheetOffered = true; openSheet().catch(showError); }
-    const fb = $("#fbBtn");
-    fb.disabled = !s.feedback_ready;
-    fb.title = s.feedback_ready ? "" : "反馈地址还没配置（安装命令里缺 -Feedback），请直接联系维护者";
-    placeFeedback();
+    st.feedbackReady = !!s.feedback_ready;
     const refused = s.password_needed || [];
     if (refused.length && (!st.pwAgainLater || Date.now() > st.pwAgainLater)) askPasswordAgain(refused[0]);
     if (s.mail_error) parts.push(s.mail_error);
@@ -1685,6 +1695,7 @@ function renderRows(emails, append, search) {
     const rmain = document.createElement("div"); rmain.className = "rmain";
     rmain.append(top, subj);
     if (e.subject_zh) { const zh = document.createElement("div"); zh.className = "zh"; zh.textContent = e.subject_zh; rmain.append(zh); }
+    if (search && e.snippet) { const sn = document.createElement("div"); sn.className = "zh snippet"; sn.textContent = e.snippet; rmain.append(sn); }
     row.append(rowLead(g, e, mailbox), rmain);  // mailview.js: the avatar, a check box on hover
     // Ctrl/Shift-click picks the row (mailview.js) instead of opening it, as in Outlook
     row.onclick = ev => (ev.ctrlKey || ev.metaKey || ev.shiftKey) ? pickRow(g, ev.shiftKey) : openMessage(e.email_id, row, mailbox);
@@ -1804,12 +1815,12 @@ function fillMoveSelect(ctx) {
 
 // Two passes: the local caches answer at once, then the server searches every message in the KOL folders,
 // Sent Items and Junk. A newer search or a folder click makes the older one drop its results.
-async function runSearch(q) {
+async function runSearch(q, server = false) {
   q = q.trim();
   if (!q) { if (st.search) await showFolder(st.mailbox); return; }
   showList();
   if (!st.search || st.search.q !== q) clearPicks();  // mailview.js
-  const search = { q, results: [], done: false };
+  const search = { q, results: [], done: false, server };  // server: the owner asked for the server's search
   st.search = search; st.listSeq++;
   document.querySelectorAll("#folders button").forEach(b => b.classList.remove("on"));
   $("#more").hidden = true; $("#moreNote").textContent = "";
@@ -1824,6 +1835,10 @@ async function runSearch(q) {
   } catch (e) {  // e.g. a query of invisible characters only: say so instead of hanging on "搜索中…"
     if (st.search === search) { search.done = true; search.note = "搜索失败：" + e.message; showSearch(); }
     return;
+  }
+  // v1.2: the primary mailbox is searched whole on this computer; the server only when asked (a button)
+  if (local.server_auto === false && !search.server) {
+    search.done = true; search.local = local; showSearch(); return;
   }
   let all;
   try { all = await api(url("all")); }
@@ -1846,8 +1861,17 @@ function showSearch() {
   const shown = st.threads.size;
   let text = `搜索“${s.q}”：${s.results.length} 封，${shown} 个会话`;
   if (!s.done) text += " · 正在搜索服务器上的全部邮件…";
+  const kept = s.local && s.local.stored;
+  if (kept && kept.stored < kept.total) text += ` · 正文已入库 ${kept.stored}/${kept.total} 封，其余的和垃圾邮件、太早的邮件只搜了标题和发件人`;
+  else if (kept) text += " · 垃圾邮件和太早的邮件只搜了标题和发件人";
   if (s.note) text += " · " + s.note;
   $("#count").textContent = text;
+  if (s.local && s.local.server_auto === false && !s.server) {  // the server's own search, on request
+    const more = document.createElement("button"); more.className = "act"; more.textContent = "到服务器再搜一次";
+    more.title = "按服务器的方式在所有文件夹里再搜一遍（慢一些，约 20 秒）";
+    more.onclick = () => { st.search = null; runSearch(s.q, true); };
+    $("#count").append(" ", more);
+  }
   // A failed server pass means only recently cached mails were searched: make that impossible to miss.
   $("#count").style.color = /失败|没搜成功/.test(s.note || "") ? "var(--bad)" : "";
   if (!shown) {
@@ -1985,8 +2009,23 @@ async function openMessage(id, rowEl, mailbox) {
   field(view, "subject").textContent = data.subject || "(无主题)";
   reader.textContent = ""; reader.append(view);
   renderThread(ctx, data);
-  field(view, "draftBtn").onclick = () => strategies(ctx);
+  field(view, "quickBtn").onclick = () => draft(ctx, { quick: true });
+  field(view, "draftBtn").onclick = () => {
+    if (!field(view, "notes").value.trim()) {
+      const n = field(view, "draftNote"); n.className = "note err";
+      n.textContent = "先在上面写几句思路；什么都不想写的话，点“一键生成回复”"; return;
+    }
+    draft(ctx, {});
+  };
   field(view, "transBtn").onclick = () => draft(ctx, { mode: "translate" });
+  // Option b of v1.2: the reply box in use (the mouse on it, or a field in it focused) starts reading what the
+  // KOL sent (history, attachments, links), so a button pressed a moment later finds it read or joins the reading.
+  // The pointer has to stay a moment: passing over the box on the way elsewhere reads nothing.
+  const replybox = field(view, "replybox");
+  let dwell = null;
+  replybox.addEventListener("pointerenter", () => { clearTimeout(dwell); dwell = setTimeout(() => prepare(ctx), 800); });
+  replybox.addEventListener("pointerleave", () => clearTimeout(dwell));
+  replybox.addEventListener("focusin", () => prepare(ctx));
   field(view, "reviseBtn").onclick = () => revise(ctx);
   field(view, "pairsBtn").onclick = () => refreshPairs(ctx);
   field(view, "zhApplyBtn").onclick = () => applyZhEdits(ctx);
@@ -1998,14 +2037,66 @@ async function openMessage(id, rowEl, mailbox) {
   for (const f of ["rto", "rcc", "rbcc"]) field(view, f).addEventListener("input", () => { ctx.rcptEdited = true; saveSoon(ctx); });
   setupAttachments(ctx);
   restoreDraft(ctx, data.kol_address).catch(() => {}).finally(() => phoneDraft(ctx).catch(() => {}));
-  if (!data.partial) return;
-  let full;
-  try { full = await api(path); }
-  catch (e) {
-    if (st.current === ctx) field(view, "threadmeta").textContent = "本会话其他邮件载入失败：" + e.message + "。重新打开可再试。";
-    return;
+  let full = data;
+  if (data.partial) {
+    try { full = await api(path); }
+    catch (e) {
+      if (st.current === ctx) field(view, "threadmeta").textContent = "本会话其他邮件载入失败：" + e.message + "。重新打开可再试。";
+      return;
+    }
+    if (st.current === ctx) renderThread(ctx, full);
   }
-  if (st.current === ctx) renderThread(ctx, full);
+  // v1.2: an old folder index was used as it was and is being read again: ask once more a moment later and show
+  // the conversation again only if its mails changed (a draft or a reply being written is never touched by it)
+  if (full.refreshing && st.current === ctx) {
+    await new Promise(res => setTimeout(res, 8000));
+    if (st.current !== ctx) return;
+    let again;
+    try { again = await api(path); } catch (e) { return; }
+    const ids = d => (d.messages || []).map(m => m.mailbox + "/" + m.email_id).join(",");
+    if (st.current === ctx && !again.partial && ids(again) !== ids(full)) renderThread(ctx, again);
+  }
+}
+
+// v1.2: the AI summary of everything exchanged with this person (every subject, both ways), made in the background
+// from the mails on this computer. Shown as plain text, marked as AI, each point with the date of its mail. A missing
+// or behind summary is asked for again every 10 s until it is up to date (at most 5 minutes).
+function showSummary(ctx, sm) {
+  const box = field(ctx.view, "summary");
+  clearTimeout(ctx.summaryTimer);
+  if (!sm) { box.hidden = true; return; }
+  box.hidden = false; box.textContent = "";
+  const add = (parent, tag, text, cls) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; parent.append(n); return n; };
+  const head = add(box, "div", "", "head");
+  add(head, "b", "AI 总结");
+  const partly = sm.readable < sm.mails ? `（正文已入库 ${sm.readable} 封，其余入库后计入）` : "";
+  add(head, "span", `与 ${sm.person} 的全部往来 · ${sm.mails} 封${partly} · ${sm.subjects} 个标题 · AI 总结，以原邮件为准`, "note");
+  const redo = add(head, "button", "重新总结", "act"); redo.type = "button";
+  redo.onclick = safe(async () => { redo.disabled = true; ctx.summarySince = null; showSummary(ctx, (await post("/api/summary/redo", { person: sm.person })).summary); });
+  const d = sm.data;
+  if (!d) add(box, "div", sm.running ? "正在总结…" : "正在总结（排队中）…", "note");
+  else {
+    if (sm.behind) add(box, "div", `有 ${sm.behind} 封新往来还没计入，更新中…`, "note");
+    add(box, "div", d.now_zh || "", "now");
+    const item = (ul, text, date) => { const li = add(ul, "li", text); if (date) add(li, "span", date, "d"); };
+    if ((d.terms || []).length) {
+      const ul = add(box, "ul");
+      d.terms.forEach(t => item(ul, `${t.settled ? "已定" : "在谈"} · ${t.item_zh}：${t.value_zh}`, t.date));
+    }
+    const more = add(box, "details"); add(more, "summary", "时间线、下一步、注意事项");
+    if ((d.timeline || []).length) { const ul = add(more, "ul"); d.timeline.forEach(t => item(ul, t.what_zh, t.date)); }
+    add(more, "div", `我方下一步：${d.next_ours_zh || "无"}`);
+    add(more, "div", `对方下一步：${d.next_theirs_zh || "无"}`);
+    if ((d.cautions || []).length) { add(more, "div", "注意："); const ul = add(more, "ul"); d.cautions.forEach(c => item(ul, c.text_zh, c.date)); }
+  }
+  if (!d || sm.behind) {
+    const started = ctx.summarySince || (ctx.summarySince = Date.now());
+    if (Date.now() - started > 300000) return;
+    ctx.summaryTimer = setTimeout(async () => {
+      if (st.current !== ctx) return;
+      try { showSummary(ctx, (await api("/api/summary?person=" + encodeURIComponent(sm.person))).summary); } catch (e) { /* next open */ }
+    }, 10000);
+  } else ctx.summarySince = null;
 }
 
 // A long conversation shows its latest FOLD_KEEP mails as rows and folds the earlier ones into one block that says
@@ -2148,6 +2239,7 @@ function renderThread(ctx, data) {
   ctx.moveIds = msgs.filter(m => m.mailbox === ctx.opened.mailbox).map(m => m.email_id);
   fillMoveSelect(ctx);
   const kols = msgs.filter(m => !m.own).length, ours = msgs.length - kols;
+  showSummary(ctx, data.summary);
   field(view, "threadmeta").textContent = data.partial ? "正在载入本会话的其他邮件…"
     : msgs.length > 1 ? `本会话共 ${msgs.length} 封：对方 ${kols} 封，我方 ${ours} 封`
       + (data.truncated ? `（会话太长，这里只列出最近 ${msgs.length} 封，更早的请到邮箱里看）` : "") : "";
@@ -2233,9 +2325,6 @@ function setTarget(ctx, m, all, auto) {
   field(v, "replybox").hidden = false;
   markTarget(ctx);
   if (auto) return;
-  if (ctx.strategyFor && ctx.strategyFor !== targetKey(ctx)) {  // options worked out for another message
-    field(v, "strategies").style.display = "none"; ctx.strategy = null; ctx.strategyFor = "";
-  }
   const card = [...v.querySelectorAll("details.msg")].find(c => c.msg === m);
   const fold = card && card.closest("details.older");
   if (fold && !fold.open) fold.open = true;
@@ -2288,65 +2377,118 @@ function startPoll(ctx) {
 }
 
 function busy(ctx, on) {
-  ["draftBtn", "transBtn", "reviseBtn", "pairsBtn", "zhApplyBtn"].forEach(f => field(ctx.view, f).disabled = on);
-  ctx.view.querySelectorAll(".opt button").forEach(b => b.disabled = on);
+  ["quickBtn", "draftBtn", "transBtn", "reviseBtn", "pairsBtn", "zhApplyBtn"].forEach(f => {
+    const b = field(ctx.view, f); if (b) b.disabled = on;
+  });
   ctx.busy = on;
   zhChanged(ctx);  // also updateSend
 }
 
-// Step 1: two or three ways to answer, best first. Nothing is written yet.
-async function strategies(ctx) {
-  ctx.drafted = true;
-  const v = ctx.view, note = field(v, "draftNote");
-  busy(ctx, true); note.className = "note";
-  note.textContent = "AI 正在读这封信和之前的往来，按谈判手册想 2 到 3 种回法，约半分钟到一分钟…";
+// v1.2 option b: the reply context (history, attachments, links) gathered before any button, once per answered mail.
+async function prepare(ctx) {
+  if (ctx.compose || !ctx.mailbox || !ctx.email_id || ctx.busy) return;
+  const target = targetKey(ctx);
+  if (ctx.prepared === target || (ctx.token && ctx.tokenFor === target)) return;
+  ctx.prepared = target;  // also after a refusal (a newsletter, junk): asked once per mail, a button still works
   try {
-    const target = targetKey(ctx);
-    const r = await post("/api/reply/strategies", { mailbox: ctx.mailbox, email_id: ctx.email_id, ctx: ctx.token,
-                                                    notes: field(v, "notes").value, ...replyRcpt(ctx) });
-    if (st.current !== ctx) return;
-    ctx.token = r.ctx; ctx.strategyFor = target;
-    ctx.offer = { options: r.options, recommended: r.recommended, chosen: null };  // the playbook review learns from it
-    const person = field(v, "person");
-    person.textContent = r.person_zh || "";
-    person.hidden = person.previousElementSibling.hidden = !r.person_zh;
-    field(v, "situation").textContent = r.situation_zh || "";
-    const box = field(v, "opts"); box.textContent = "";
-    r.options.forEach((o, i) => {
-      const el = document.createElement("div"); el.className = "opt" + (i === r.recommended ? " rec" : "");
-      const h = document.createElement("h4"); h.textContent = `方案 ${i + 1} · ${o.title_zh}`;
-      if (i === r.recommended) { const b = document.createElement("span"); b.className = "badge"; b.textContent = "推荐"; h.append(b); }
-      el.append(h);
-      for (const [lbl, key, cls] of [["怎么回", "approach_zh", ""], ["为什么", "why_zh", ""], ["风险", "risk_zh", " risk"]]) {
-        const l = document.createElement("div"); l.className = "lbl"; l.textContent = lbl;
-        const t = document.createElement("div"); t.className = "txt" + cls; t.textContent = o[key] || "";
-        el.append(l, t);
-      }
-      const btn = document.createElement("button"); btn.className = "act" + (i === r.recommended ? " primary" : "");
-      btn.textContent = "用这个方案起草";
-      btn.onclick = () => {
-        box.querySelectorAll(".opt").forEach(x => x.classList.remove("chosen")); el.classList.add("chosen");
-        draft(ctx, { strategy: o, chosen: i });
-      };
-      el.append(btn); box.append(el);
-    });
-    field(v, "strategies").style.display = "block";
-    note.textContent = "选一个方案，AI 按它起草。都不满意，就改改上面的要点再点“按手册起草”。";
-  } catch (e) { note.className = "note err"; note.textContent = "出策略失败：" + e.message; }
-  finally { busy(ctx, false); }
+    const r = await post("/api/reply/prepare", { mailbox: ctx.mailbox, email_id: ctx.email_id });
+    // for this mail, unless a draft for it brought its own token meanwhile
+    if (st.current === ctx && targetKey(ctx) === target && ctx.tokenFor !== target) { ctx.token = r.ctx; ctx.tokenFor = target; }
+  } catch (e) { /* see above */ }
 }
 
-// Step 2 and every revision: a draft plus its verified paragraph-by-paragraph Chinese.
+// A draft whose checks never finished (failed, KOL Mail restarted, the page moved on, or the autosave brought it
+// back) has had no rule check: it says so, and 更新对照 runs the checks on the text as it stands, not only the
+// side-by-side, before it can be sent.
+const UNCHECKED = "⚠️ 这版还没做完红线检查，点“更新对照”会重新检查（中文对照 + 红线检查），检查完才能发送";
+function markUnchecked(ctx, on) {
+  ctx.unchecked = on;
+  const box = field(ctx.view, "rapproval"), lines = box.textContent.split("\n").filter(l => l && l !== UNCHECKED);
+  box.textContent = (on ? [UNCHECKED, ...lines] : lines).join("\n") || "无";
+}
+
+async function recheck(ctx) {
+  const v = ctx.view, note = field(v, "pairsNote"), text = field(v, "rbody").value;
+  if (!text.trim() || ctx.checking) return;
+  busy(ctx, true); note.className = "note"; note.textContent = "正在重新检查…";
+  let id = null;
+  try {
+    const r = await post("/api/reply/recheck", { mailbox: ctx.mailbox, email_id: ctx.email_id, ctx: ctx.token, text,
+                                                  notes: field(v, "notes").value, feedback_history: ctx.feedbackLog || [],
+                                                  ...replyRcpt(ctx) });
+    id = r.check;
+  } catch (e) { note.className = "note err"; note.textContent = "重新检查没开始：" + e.message; }
+  finally { busy(ctx, false); }
+  if (id && st.current === ctx) { note.textContent = ""; await followChecks(ctx, id, field(v, "draftNote")); }
+}
+
+// The checks of a draft that came first (v1.2): the side-by-side, the rule check and any rewrite they need run on
+// the server; the body stays read-only and sending shut until they are done. A rewrite replaces the body.
+async function followChecks(ctx, checkId, note) {
+  const v = ctx.view, body = field(v, "rbody");
+  ctx.checking = true; body.readOnly = true; lockForChecks(ctx, true); updateSend(ctx);
+  note.className = "note";
+  note.textContent = "稿子好了，正在逐段回译、做红线检查，检查完才能发送（正文先不能改）…";
+  try {
+    for (;;) {
+      await new Promise(res => setTimeout(res, 1000));
+      if (st.current !== ctx) return;
+      const r = await api("/api/reply/check?id=" + encodeURIComponent(checkId));
+      if (st.current !== ctx) return;
+      if (r.state === "rewriting") { note.textContent = "发现红线问题，正在改写，改完换成新稿…"; continue; }
+      if (r.state === "failed") {
+        note.className = "note err"; note.textContent = "中文对照或检查没做完：" + (r.error || "") + "。点“更新对照”再试";
+        return;
+      }
+      if (r.state !== "done") continue;
+      const rewritten = (r.reply_body || "") !== body.value;
+      if (rewritten) { body.value = r.reply_body || ""; ctx.aiBody = body.value; }
+      ctx.compliance = r.compliance || null; ctx.unchecked = false;
+      showStrategy(ctx, r);
+      field(v, "rapproval").textContent = [...(r.warnings || []), r.needs_approval_zh || "无"].join("\n");
+      showPairs(ctx, r.pairs);
+      saveSoon(ctx);
+      note.className = r.pairs && r.pairs.ok ? "note" : "note err";
+      note.textContent = !(r.pairs && r.pairs.ok) ? "检查做完了，但中文对照没生成完整，先点“更新对照”。"
+        : rewritten ? "发现红线问题，已自动改写成新稿（下面是改好的）。对照的每一段都是单独回译的，核对无误再发送。"
+        : "检查做完了。对照的每一段都是单独回译的，核对无误再发送。";
+      return;
+    }
+  } catch (e) { if (st.current === ctx) { note.className = "note err"; note.textContent = "检查出错：" + e.message; } }
+  finally {
+    ctx.checking = false; body.readOnly = false; lockForChecks(ctx, false);
+    if (ctx.unchecked) { markUnchecked(ctx, true); saveSoon(ctx); }
+    updateSend(ctx);
+  }
+}
+
+// While the checks run, nothing else may change the text they are checking (they replace it when they rewrite).
+function lockForChecks(ctx, on) {
+  ["pairsBtn", "zhApplyBtn", "phoneLoad", "reviseBtn", "quickBtn", "draftBtn", "transBtn"].forEach(f => {
+    const b = field(ctx.view, f); if (b) b.disabled = on;
+  });
+}
+
+function showStrategy(ctx, r) {
+  const said = [r.strategy_zh ? "这次的回法（AI 自己定的）：" + r.strategy_zh : "", r.notes_zh || ""].filter(Boolean);
+  field(ctx.view, "rstrategy").textContent = said.join("\n");
+}
+
+// Every draft and revision: the draft, then (v1.2) its verified paragraph-by-paragraph Chinese and its checks.
 async function draft(ctx, opts) {
   ctx.drafted = true;
   const v = ctx.view, translate = opts.mode === "translate";
   const note = opts.feedback ? field(v, "reviseNote") : field(v, "draftNote");
   if (ctx.compose && !field(v, "cto").value.trim()) { note.className = "note err"; note.textContent = "先填收件人"; return; }
+  if (ctx.checking) { note.className = "note err"; note.textContent = "上一版还在检查，等它做完"; return; }
   busy(ctx, true); note.className = "note";
-  note.textContent = translate ? "正在把你的中文译成对方的语言，再逐段回译核对…" :
-    opts.feedback ? "AI 正在按你的意见修改，改完再逐段回译核对…" :
+  let pending = false;  // a pure translation: its side-by-side is asked for once the text is on the page
+  let check = null;     // a reply draft (v1.2): its checks follow (followChecks)
+  note.textContent = translate && !opts.feedback ? "正在把你的中文直译成对方的语言…" : translate ? "正在按你的意见改译文…" :
+    opts.feedback ? "AI 正在按你的意见修改…" :
     ctx.compose ? "AI 正在按你的要点起草，跟对方以前有往来的话会先读一遍，写完再逐段回译核对，约一分钟…"
-                : "AI 正在按选定方案起草，写完再逐段回译核对，约一分钟…";
+    : opts.quick ? "AI 正在读往来、按手册定回法并写稿，约 20–30 秒…"
+    : "AI 正在按你的思路起草…";
   try {
     // A revision carries the owner's earlier rounds of feedback on this draft too: they still hold.
     const common = { ctx: ctx.token, mode: translate ? "translate" : "draft", notes: field(v, "notes").value,
@@ -2354,15 +2496,22 @@ async function draft(ctx, opts) {
                      feedback_history: opts.feedback ? ctx.feedbackLog || [] : [] };
     const asked = ctx.compose ? composeFields(ctx) : null;
     const target = targetKey(ctx);
+    const where = { ...replyRcpt(ctx), mailbox: ctx.mailbox, email_id: ctx.email_id };
+    // the one-click move stays the one a revision keeps to (ctx.strategy); the owner never chose it (ctx.offer)
     const r = ctx.compose ? await post("/api/compose/draft", { ...common, ...asked })
-      : await post("/api/reply/draft", { ...common, ...replyRcpt(ctx), mailbox: ctx.mailbox, email_id: ctx.email_id,
+      : opts.quick ? await post("/api/reply/quick", { ctx: ctx.token, notes: common.notes, ...where })
+      : await post("/api/reply/draft", { ...common, ...where, stage: "draft",
                                          strategy: translate ? null : (opts.strategy || ctx.strategy || null) });
     if (st.current !== ctx) return;  // the user moved on; drop this draft rather than attach it to another email
-    ctx.token = r.ctx; if (opts.strategy) ctx.strategy = opts.strategy;
-    if (opts.strategy && ctx.offer && Number.isInteger(opts.chosen)) ctx.offer = { ...ctx.offer, chosen: opts.chosen };
-    if (!opts.strategy && !opts.feedback && !opts.previous) ctx.offer = null;  // drafted from the notes alone
+    ctx.token = r.ctx; ctx.tokenFor = target; if (opts.strategy) ctx.strategy = opts.strategy;
+    if (opts.quick) ctx.strategy = r.strategy_zh ? { title_zh: "AI 自选的回法", approach_zh: r.strategy_zh } : null;
+    else if (!opts.feedback && !opts.previous) ctx.strategy = null;  // drafted from the notes alone
+    ctx.offer = null;  // v1.2: no options are offered in a mail reply any more
     if (!opts.feedback) ctx.zhEditsLog = [];
-    ctx.compliance = r.compliance || null; ctx.mode = translate ? "translate" : "draft";
+    // mode: what the learning tells apart; a one-click draft is the AI's own choice, never the owner's
+    ctx.compliance = r.compliance || null;
+    if (!opts.feedback) ctx.mode = translate ? "translate" : opts.quick ? "quick" : "draft";
+    else if (ctx.mode === "translate") ctx.mode = "draft";  // a revision is written by the drafting prompt
     ctx.feedbackLog = opts.feedback ? [...(ctx.feedbackLog || []), opts.feedback].slice(-20) : [];
     ctx.sent = false;
     if (!ctx.compose) { ctx.draftFor = target; ctx.draftRcpt = normRcpt(field(v, "rto").value); markTarget(ctx); }
@@ -2379,16 +2528,26 @@ async function draft(ctx, opts) {
     field(v, "rlang").textContent = r.reply_language || "";
     field(v, "rbody").value = r.reply_body || "";
     ctx.aiBody = r.reply_body || "";  // revise() tells a hand edit after this from the AI's own text
-    field(v, "rstrategy").textContent = r.notes_zh || "";
+    showStrategy(ctx, r);
     field(v, "rapproval").textContent = [...(r.warnings || []), r.needs_approval_zh || "无"].join("\n");
     field(v, "sendNote").textContent = "";
     showPairs(ctx, r.pairs);
     if (opts.feedback) field(v, "feedback").value = "";
     saveSoon(ctx);
-    note.textContent = r.pairs && r.pairs.ok ? "草稿好了。对照的每一段都是单独回译的，核对无误再发送。"
+    pending = !!r.pairs_pending;
+    check = r.checks_pending ? r.check : null;
+    if (check) markUnchecked(ctx, true);  // until followChecks sees them done (also what the autosave keeps)
+    else if (ctx.unchecked) markUnchecked(ctx, false);
+    note.textContent = pending ? "译文好了（按你写的中文直译，没有对照手册），正在逐段回译生成中文对照，对照好了才能发送…"
+      : r.pairs && r.pairs.ok ? "草稿好了。对照的每一段都是单独回译的，核对无误再发送。"
       : "草稿好了，但中文对照没生成完整，先点“更新对照”。";
   } catch (e) { note.className = "note err"; note.textContent = (opts.feedback ? "修改失败：" : "起草失败：") + e.message; }
   finally { busy(ctx, false); }
+  if (check && st.current === ctx) await followChecks(ctx, check, note);
+  if (pending && st.current === ctx) {
+    await refreshPairs(ctx);
+    if (st.current === ctx && ctx.pairs) note.textContent = "译文和中文对照都好了。对照的每一段都是单独回译的，核对无误再发送。";
+  }
 }
 
 // replyflow.HAND_EDIT, word for word: the draft was edited by hand after the last AI version, which wins over the
@@ -2498,7 +2657,7 @@ function markStale(ctx) {
 function updateSend(ctx) {
   const btn = field(ctx.view, "sendBtn"), body = field(ctx.view, "rbody").value;
   // Chinese corrected but not applied yet: what would go out is still the old wording.
-  btn.disabled = !!(ctx.busy || ctx.sent || !ctx.pairs || ctx.pairs.text !== body || !body.trim() || zhEdits(ctx).length
+  btn.disabled = !!(ctx.busy || ctx.checking || ctx.sent || !ctx.pairs || ctx.pairs.text !== body || !body.trim() || zhEdits(ctx).length
                     || (ctx.compose && !subjectChecked(ctx)));
 }
 
@@ -2516,7 +2675,7 @@ function showSubjectZh(ctx) {
 async function checkSubject(ctx) {
   const s = oneLine(field(ctx.view, "rsubject").value);
   if (!s) return;
-  const p = await post("/api/reply/pairs", { text: s });
+  const p = await post("/api/reply/pairs", { text: s, mode: ctx.mode === "translate" ? "translate" : "" });
   if (st.current !== ctx || oneLine(field(ctx.view, "rsubject").value) !== s) return;
   ctx.subjectOk = p.ok ? s : null; ctx.subjectZh = p.ok ? p.rows.map(r => r.zh).join("") : "";
   showSubjectZh(ctx);
@@ -2525,9 +2684,13 @@ async function checkSubject(ctx) {
 async function refreshPairs(ctx) {
   const v = ctx.view, note = field(v, "pairsNote"), text = field(v, "rbody").value;
   if (!text.trim()) return;
+  if (ctx.unchecked && !ctx.compose && ctx.mode !== "translate") return recheck(ctx);
   busy(ctx, true); note.className = "note"; note.textContent = "正在逐段回译…";
   try {
-    const p = await post("/api/reply/pairs", { text });
+    // a pure translation's side-by-side keeps to the translator for its second try (mode translate)
+    // the same text once more: the owner wants it checked anew, not the paragraphs kept from before
+    const p = await post("/api/reply/pairs", { text, mode: ctx.mode === "translate" ? "translate" : "",
+                                               again: !!(ctx.pairs && ctx.pairs.text === text) });
     if (st.current !== ctx) return;
     if (field(v, "rbody").value !== text) { markStale(ctx); return; }  // edited again while it ran
     showPairs(ctx, p);
@@ -2597,6 +2760,8 @@ async function restoreDraft(ctx, address) {
   ctx.offer = parsed(d.strategy, null); if (ctx.offer && !Array.isArray(ctx.offer.options)) ctx.offer = null;
   ctx.zhEditsLog = parsed(d.zh_edits, []); if (!Array.isArray(ctx.zhEditsLog)) ctx.zhEditsLog = [];
   ctx.compliance = parsed(d.compliance, null); ctx.mode = d.mode || "";
+  // a v1.2 draft saved before its checks were done: they run again before it can be sent
+  const neverChecked = (d.mode === "quick" || d.mode === "draft") && !(ctx.compliance && ctx.compliance.checked);
   if (!ctx.compose) {  // the message it answers and its recipients, as they were when it was saved
     const [box, id] = (d.target || "").split("\n");
     // Saved per person, not per conversation: a message this (fully loaded) conversation does not hold is not kept.
@@ -2630,6 +2795,7 @@ async function restoreDraft(ctx, address) {
     showPairs(ctx, null);
     const pn = field(v, "pairsNote");
     pn.className = "stale"; pn.textContent = "这是自动保存的草稿，点“更新对照”重新核对后才能发送";
+    if (neverChecked && !ctx.compose) markUnchecked(ctx, true);
   }
   const when = new Date(d.saved_at * 1000), note = field(v, "savedNote");
   note.textContent = `已恢复 ${when.toLocaleDateString()} ${when.toTimeString().slice(0, 5)} 自动保存的草稿`;
@@ -2748,56 +2914,6 @@ function openCompose() {
   field(view, "cto").focus();
 }
 $("#composeBtn").onclick = () => safe(openCompose)();
-
-// ---------------------------------------------------------------- the 反馈 button stays where it can be seen
-// It sits in the bottom right corner of the window. A browser window that reaches below the screen's free area (its
-// lower edge under the taskbar or the Dock, or off the screen) hides that corner: the button is lifted into sight.
-// If it is still not visible (hidden by a style the page did not set, covered by something an extension lays over
-// the page), the page tells the maintainer what it saw, once per load (POST /api/selfcheck, an automatic report).
-function placeFeedback() {
-  const b = $("#fbBtn");
-  if (!b) return;
-  let up = 0, left = 0;
-  try {
-    const s = window.screen, zoom = window.innerWidth ? window.outerWidth / window.innerWidth : 1;
-    // full screen (F11): taskbar and Dock are out of the way, the free area just doesn't say so
-    if (document.fullscreenElement || matchMedia("(display-mode: fullscreen)").matches
-        || (window.innerHeight >= s.height && window.innerWidth >= s.width)) throw new Error("full screen");
-    const z = zoom > 0.25 && zoom < 5 && Math.abs(zoom - 1) > 0.06 ? zoom : 1;  // page zoom: DIPs per CSS pixel
-    const freeBottom = (s.availTop || 0) + s.availHeight, freeRight = (s.availLeft || 0) + s.availWidth;
-    const slack = 10;  // a maximized window on Windows reaches 8 pixels past every edge, unseen
-    up = Math.max(0, window.screenY + window.outerHeight - freeBottom - slack) / z;
-    left = Math.max(0, window.screenX + window.outerWidth - freeRight - slack) / z;
-    up = Math.min(up, Math.max(0, window.innerHeight - 80)); left = Math.min(left, Math.max(0, window.innerWidth - 100));
-  } catch { /* no screen information: the corner it is */ }
-  b.style.bottom = Math.round(18 + up) + "px"; b.style.right = Math.round(18 + left) + "px";
-  if (!st.feedbackChecked && Date.now() - PAGE_STARTED > 15000 && !document.querySelector("dialog[open]")
-      && !document.body.classList.contains("login") && document.visibilityState === "visible") {
-    st.feedbackChecked = true;
-    checkFeedbackVisible(b, up, left);
-  }
-}
-const PAGE_STARTED = Date.now();
-window.addEventListener("resize", placeFeedback);
-
-function checkFeedbackVisible(b, up, left) {
-  const r = b.getBoundingClientRect(), cs = getComputedStyle(b);
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  const top = document.elementFromPoint(cx, cy);
-  const describe = el => el ? (el.tagName.toLowerCase() + (el.id ? "#" + el.id : "")
-    + (typeof el.className === "string" && el.className ? "." + el.className.trim().split(/\s+/).slice(0, 3).join(".") : "")).slice(0, 80) : "";
-  let kind = "";
-  if (cs.display === "none" || cs.visibility !== "visible" || Number(cs.opacity) < 0.3 || !r.width || !r.height) kind = "样式被改";
-  else if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) kind = "在窗口外";
-  else if (top && top !== b && !b.contains(top)) kind = "被页面上的东西挡住";
-  if (!kind) return;
-  const s = window.screen;
-  post("/api/selfcheck", { kind, covered_by: describe(top), parent: top ? describe(top.parentElement) : "",
-    style: `${cs.display}/${cs.visibility}/${cs.opacity}/${cs.zIndex}`, rect: [r.left, r.top, r.width, r.height].map(Math.round),
-    viewport: [window.innerWidth, window.innerHeight], window: [window.screenX, window.screenY, window.outerWidth, window.outerHeight],
-    screen: [s.availLeft, s.availTop, s.availWidth, s.availHeight, s.width, s.height], lifted: [Math.round(up), Math.round(left)],
-    dpr: window.devicePixelRatio, ua: navigator.userAgent.slice(0, 160) }).catch(() => {});
-}
 
 $("#refresh").onclick = safe(() => st.search ? runSearch(st.search.q) : loadList());
 $("#hideSelf").onchange = safe(async () => {
@@ -3213,7 +3329,8 @@ function showSetupTab(id) {
   }
 }
 for (const t of document.querySelectorAll("#setupDlg [role=tab]")) {
-  t.onclick = safe(() => t.dataset.tab === "setupSheet" ? openSheet() : t.dataset.tab === "setupMail" ? openMail() : openSetup());
+  t.onclick = safe(() => t.dataset.tab === "setupSheet" ? openSheet() : t.dataset.tab === "setupMail" ? openMail()
+    : t.dataset.tab === "setupFeedback" ? openFeedbackSetup() : openSetup());
   t.onkeydown = e => {
     if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
     const tabs = [...document.querySelectorAll("#setupDlg [role=tab]")], i = tabs.indexOf(t);
@@ -3916,17 +4033,56 @@ $("#pbReviewBtn").onclick = safe(async () => {
 setTimeout(safe(checkPlaybookNotice), 4000);
 setInterval(safe(checkPlaybookNotice), 120000);
 
-$("#fbBtn").onclick = () => { $("#fbNote").textContent = ""; $("#fbDlg").showModal(); $("#fbText").focus(); };
+// 反馈: always open. Without an address (or without network) what is written waits on this machine and goes out by
+// itself later (app.py api_feedback); the dialog says so instead of the button turning grey.
+function openFeedback() {
+  $("#fbNote").textContent = "";
+  const state = $("#fbState");
+  state.hidden = st.feedbackReady !== false;
+  state.textContent = "这台电脑还没有反馈地址：写好照样点发送，会先存在本机，等新版本带来地址（或"
+    + (document.body.classList.contains("login") ? "登录后" : "") + "在“设置 → 反馈”里填上）后自动发出。";
+  $("#fbDlg").showModal(); $("#fbText").focus();
+}
+$("#fbBtn").onclick = openFeedback;
+$("#fbLogin").onclick = openFeedback;
 $("#fbClose").onclick = () => $("#fbDlg").close();
 $("#fbSend").onclick = safe(async () => {
   const text = $("#fbText").value.trim(), note = $("#fbNote");
   if (!text) { note.textContent = "先写点内容"; return; }
   const kind = (document.querySelector("input[name=fbkind]:checked") || {}).value || "other";
   $("#fbSend").disabled = true; note.className = "note"; note.textContent = "发送中…";
-  try { await post("/api/feedback", { text, kind }); $("#fbText").value = ""; note.textContent = "已发送，谢谢！"; }
+  try {
+    const r = await post("/api/feedback", { text, kind });
+    $("#fbText").value = "";
+    note.textContent = r.queued ? r.note || "暂时发不出去，已存在本机，会自动补发。" : "已发送，谢谢！";
+  }
   catch (e) { note.className = "note err"; note.textContent = e.message; }
   finally { $("#fbSend").disabled = false; }
 });
+
+function showFeedbackAddress(d) {
+  const from = { settings: "这里填的地址", release: "版本自带的地址" }[d.source];
+  $("#fbAddrState").textContent = (from ? `现在用的是${from}（结尾 …${d.tail}）。` : "现在没有反馈地址：反馈会先存在本机。")
+    + (d.waiting ? ` 有 ${d.waiting} 条反馈还在等着发${d.error ? "（" + d.error + "）" : ""}。` : "");
+}
+async function openFeedbackSetup() {
+  const d = await api("/api/feedback/address");  // first: a failed request leaves the tab that was open
+  const fromTab = document.activeElement && document.activeElement.getAttribute("role") === "tab";
+  showSetupTab("setupFeedback");
+  $("#fbAddrNote").textContent = "";
+  showFeedbackAddress(d);
+  if (!$("#setupDlg").open) $("#setupDlg").showModal();
+  if (!fromTab) $("#fbAddr").focus();  // arrow keys on the tabs keep going through the tabs
+}
+$("#fbAddrSave").onclick = safe(async () => {
+  const note = $("#fbAddrNote"); note.className = "note"; note.textContent = "保存中…";
+  try {
+    const d = await post("/api/feedback/address", { url: $("#fbAddr").value.trim() });
+    $("#fbAddr").value = ""; showFeedbackAddress(d); st.feedbackReady = !!d.source;
+    note.textContent = d.waiting ? "已保存，等着的反馈稍后自动补发" : "已保存";
+  } catch (e) { note.className = "note err"; note.textContent = e.message; }
+});
+$("#fbAddrClose").onclick = () => $("#setupDlg").close();
 </script>
 <script src="/static/tgsetup.js"></script>
 <script src="/static/chats.js"></script>

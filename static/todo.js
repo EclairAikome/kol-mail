@@ -302,6 +302,31 @@
     return out;
   }
 
+  // The newest mail of this KOL's conversation, or their private chat. Found nothing (or an agency address several
+  // KOLs share): the mail search runs on their name instead, so nothing is guessed.
+  async function goTo(i, where) {
+    const note = $t("#todoGoNote");
+    if (note) note.textContent = "在找…";
+    let r;
+    try {
+      const res = await fetch("/api/kol/locate?kol_id=" + encodeURIComponent(i.kol_id), { headers: { "X-KOL-Mail": "1" } });
+      r = await res.json();
+      if (!res.ok) throw new Error(r.error || res.statusText);
+    } catch (e) { if (note) note.textContent = "没找到：" + e.message; return; }
+    if (where === "chat" && (r.chats || []).length) {
+      show(false); location.hash = "#chat=" + r.chats[0]; return;
+    }
+    if (where === "mail" && r.mail) {
+      show(false); location.hash = `#open=${encodeURIComponent(r.mail.mailbox)}/${r.mail.email_id}/${r.mail.account}`; return;
+    }
+    const name = r.kol || i.kol || "";
+    if (note) note.textContent = r.shared ? "这个邮箱对应好几位达人，搜一下让你挑" : `没找到这位达人的${where === "chat" ? "私信" : "邮件"}，搜一下名字`;
+    if (!name) return;
+    show(false);
+    const box = document.querySelector('input[type="search"]');
+    if (box) { box.value = r.shared && r.kol ? r.kol : name; box.form ? box.form.requestSubmit() : null; }
+  }
+
   function detail() {
     const d = st.data || {};
     const all = [...(d.items || []), ...(d.closed_today || [])];
@@ -338,6 +363,10 @@
         i.nags ? el("span", { text: `提醒过 ${i.nags} 次` }) : null,
         !open && el("span", { text: i.status === "done" ? `已了结 ${i.closed}` : `不用做 ${i.closed}` })),
       i.detail && el("div", { class: "why", text: i.detail }),
+      i.kol_id && el("div", { class: "acts" },  // v1.2: straight to where this KOL is talked to
+        el("button", { class: "act", type: "button", onclick: () => goTo(i, "mail") }, "看邮件往来"),
+        el("button", { class: "act", type: "button", onclick: () => goTo(i, "chat") }, "看私信"),
+        el("span", { class: "note", id: "todoGoNote" })),
       open ? el("div", { class: "acts" },
         el("button", { class: "act primary", type: "button", onclick: () => act(i.id, "done") },
           tune ? "采纳" : i.owner === "me" ? "做完了" : "对方给了"),

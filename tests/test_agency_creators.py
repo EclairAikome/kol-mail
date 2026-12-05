@@ -138,7 +138,7 @@ def test_the_reply_context_reads_the_creators_history_and_answers_the_manager(wo
     async def body(bridge, box, uid):
         return full(next(m for m in ALL if m[1]["email_id"] == uid))
 
-    async def materials(found):
+    async def materials(found, ours=None):
         return []
     monkeypatch.setattr(app, "load_body", body)
     monkeypatch.setattr(app, "email_materials", materials)

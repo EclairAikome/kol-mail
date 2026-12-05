@@ -54,6 +54,8 @@ def main(args: list[str]) -> int:
         print(version)
     elif args[:1] == ["quota"]:
         print("quota: plenty")
+    elif args[:2] == ["run", "--help"]:  # no --variant: KOL Mail passes no reasoning variant to this one
+        print("codemaker run [message..]\n  -m, --model  model to use\n  --format  json\n  --dir  folder")
     elif args[:1] == ["models"]:
         print("\n".join(MODELS))
     elif args[:2] == ["session", "delete"]:

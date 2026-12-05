@@ -13,6 +13,10 @@ Links open outside the reader (target=_blank, no referrer)."""
 
 from __future__ import annotations
 
+# Bump whenever sanitize() changes what it keeps or removes: mails kept on disk (mailstore.py) sanitized by an older
+# version are then read again instead of being shown as they were stored.
+SANITIZER_VERSION = 1
+
 import html
 import re
 from html.parser import HTMLParser

@@ -254,6 +254,7 @@ def test_prefetch_reads_whole_and_an_older_cached_body_is_read_again(mailbox, mo
     cached without "kolmail" (before an update, or a fallback read) is read again while the patched server runs."""
     monkeypatch.setattr(app, "HTML_MAIL", True)
     monkeypatch.setattr(app.MailBridge, "whole_missing", False)
+    monkeypatch.setattr(app, "BATCH_READ", False)  # the single reads (v1.2 batches them: tests/test_v12_batch_app.py)
     monkeypatch.setattr(app, "learn_person", lambda m: None)
     calls = []
 

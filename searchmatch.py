@@ -41,6 +41,25 @@ def _starts_word(text: str, i: int) -> bool:
     return before.isdigit() != here.isdigit()
 
 
+def find(q: str, text: str) -> int:
+    """Where in text the query first matches by the rule of matcher(q) (a word start for Latin letters and
+    digits; anywhere for a script without spaces): the index of that place, or -1."""
+    if not text:
+        return -1
+    if not by_words(q):
+        low = text.casefold()
+        return low.find(q.casefold()) if len(low) == len(text) else text.lower().find(q.lower())
+    words = q.split()
+    phrase = re.compile(r"\s+".join(re.escape(w) for w in words), re.IGNORECASE)
+    edge = q[:1].isalnum()
+    pos = 0
+    while m := phrase.search(text, pos):
+        if not edge or _starts_word(text, m.start()):
+            return m.start()
+        pos = m.start() + 1
+    return -1
+
+
 def matcher(q: str) -> Callable[[str], bool]:
     """A test of one text against the query (already stripped and with single spaces). Its .needle is the query as
     a plain substring search sees it (casefolded), the way the server's IMAP TEXT search matched."""

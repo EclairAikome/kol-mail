@@ -180,7 +180,9 @@
 
   async function openConv(key) {
     if (st.key !== key) Object.assign(st, { key, ctx: "", draft: null, pairs: null, rowsHit: [], feedbackLog: [],
-                                            sendLocked: false, msgs: [], total: 0 });
+                                            sendLocked: false, msgs: [], total: 0, checking: false, unchecked: false,
+                                            pendingCheck: null, pendingPairs: false, strategy: null, mode: "",
+                                            prepared: false });
     if (location.hash !== "#chat=" + key) history.replaceState(null, "", "#chat=" + key);
     await refreshConv(true);
     for (const r of side.querySelectorAll(".row")) r.classList.remove("on");
@@ -359,9 +361,10 @@
 
   function replyBox() {
     const box = el("div", { class: "reply chat-reply", id: "chatReply" },
-      el("textarea", { id: "chatNotes", placeholder: "可以先写几句要点（比如“报 2 条 80 美元，先问受众国家”），也可以空着直接起草；写好了整段中文回复就点“翻译我写的中文”", maxlength: "4000" }),
+      el("textarea", { id: "chatNotes", onfocus: () => prepare(), placeholder: "什么都不写，直接点“一键生成回复”；想自己定方向，写几句思路（比如“报 2 条 80 美元，先问受众国家”）再点“按我的思路起草”；写好了整段中文回复，点“翻译我写的中文”（直译，不对照手册）", maxlength: "4000" }),
       el("div", { class: "row2" },
-        el("button", { class: "act primary", type: "button", onclick: () => strategies() }, "按手册起草"),
+        el("button", { class: "act primary", type: "button", onclick: () => draft({ quick: true }) }, "一键生成回复"),
+        el("button", { class: "act", type: "button", onclick: () => byNotes() }, "按我的思路起草"),
         el("button", { class: "act", type: "button", onclick: () => draft({ mode: "translate" }) }, "翻译我写的中文"),
         el("span", { class: "note", id: "chatNote" })),
       el("div", { id: "chatOpts" }),
@@ -385,55 +388,118 @@
     } finally { if (st.busy === key) st.busy = null; }
   }
 
-  function strategies() {
-    return busy("AI 在读对话、想回法…", async key => {
-      const d = await call("/api/chat/strategies", { key, ctx: st.ctx, notes: $c("#chatNotes", pane).value });
-      if (key !== st.key) return;
-      st.ctx = d.ctx;
-      const box = $c("#chatOpts", pane);
-      box.replaceChildren(...kids(el("p", { class: "body", text: d.situation_zh }),
-        el("div", { class: "opts" }, ...d.options.map((o, i) => el("div", { class: "opt" + (i === d.recommended ? " rec" : "") },
-          el("h4", {}, o.title_zh, i === d.recommended ? el("span", { class: "badge", text: "推荐" }) : null),
-          el("div", { class: "lbl", text: "怎么回" }), el("div", { class: "txt", text: o.approach_zh }),
-          el("div", { class: "lbl", text: "为什么" }), el("div", { class: "txt", text: o.why_zh }),
-          el("div", { class: "lbl", text: "风险" }), el("div", { class: "txt risk", text: o.risk_zh }),
-          el("button", { class: "act primary", type: "button", onclick: () => draft({ strategy: o }, i) }, "用这个方案起草"))))));
-      st.offer = { options: d.options, recommended: d.recommended, chosen: null };
-      note("");
-    });
+  // v1.2 option b: the chat's context (translations, photos, documents, links) read before any button
+  async function prepare() {
+    const key = st.key;
+    if (!key || st.prepared === key || st.busy === key) return;
+    st.prepared = key;
+    try {
+      const r = await call("/api/chat/prepare", { key, ctx: st.ctx });
+      if (key === st.key && !st.ctx) st.ctx = r.ctx;
+    } catch (e) { /* a button still gathers it */ }
   }
 
-  function draft(extra, chosen) {
-    return busy("AI 在起草…", async key => {
-      // the owner's earlier change requests keep holding in later rounds, as in a mail reply
-      const body = { key, ctx: st.ctx, notes: $c("#chatNotes", pane).value, ...extra,
+  function byNotes() {
+    if (!$c("#chatNotes", pane).value.trim()) { note("先在上面写几句思路；什么都不想写的话，点“一键生成回复”", true); return; }
+    return draft({});
+  }
+
+  // extra.quick: 一键生成回复; extra.mode "translate": the owner's Chinese translated only; otherwise the owner's
+  // notes (按我的思路起草) or a revision. Every draft but a pure translation has its checks follow (followChecks).
+  function draft(extra) {
+    if (st.checking) { note("上一版还在检查，等它做完", true); return Promise.resolve(); }
+    const pure = extra.mode === "translate" && !extra.feedback, quick = !!extra.quick;
+    return busy(pure ? "正在把你的中文直译成对方的语言…" : quick ? "AI 正在读对话、按手册定回法并写稿，约 20–30 秒…" : "AI 在起草…", async key => {
+      // the owner's earlier change requests keep holding in later rounds, as in a mail reply; a revision keeps to
+      // the move the one-click draft chose (st.strategy)
+      const { quick: _, ...rest } = extra;
+      const body = { key, ctx: st.ctx, notes: $c("#chatNotes", pane).value, ...rest,
+                     ...(pure ? {} : { stage: "draft" }),
                      feedback_history: extra.feedback ? st.feedbackLog || [] : [] };
-      const d = await call("/api/chat/draft", body);
+      const d = await call(quick ? "/api/chat/quick" : "/api/chat/draft", body);
       if (key !== st.key) return;
       st.feedbackLog = extra.feedback ? [...(st.feedbackLog || []), extra.feedback].slice(-20) : [];
-      // what the playbook review learns from: the AI's last version, the strategy taken, the corrections
-      if (extra.strategy && st.offer && Number.isInteger(chosen)) st.offer = { ...st.offer, chosen };
-      if (!extra.strategy && !extra.feedback) st.offer = null;
+      // what the playbook review learns from: the AI's last version and the corrections; a one-click move is the
+      // AI's own (mode quick), never an option the owner chose
+      st.offer = null;  // no options are offered any more; a one-click move is the AI's (mode quick)
       if (!extra.feedback) st.zhEditsLog = [];
-      st.aiBody = d.reply_body || ""; st.compliance = d.compliance || {}; st.mode = extra.mode || "draft";
+      st.aiBody = d.reply_body || ""; st.compliance = d.compliance || {};
+      st.mode = !extra.feedback ? (pure ? "translate" : quick ? "quick" : "draft")
+        : st.mode === "translate" ? "draft" : st.mode || "draft";
       // d.newest belongs to this draft: what the conversation looked like when it was written (sendIt sends it)
       st.ctx = d.ctx; st.language = d.reply_language || "";
       st.draft = d; st.pairs = d.pairs; st.sendLocked = false;
+      st.pendingPairs = !!d.pairs_pending;  // a pure translation: its side-by-side is asked for right after
+      st.pendingCheck = d.checks_pending ? d.check : null;
+      st.checking = !!st.pendingCheck; st.unchecked = st.checking;
       renderDraft(d.reply_body);
-      note("");
+      note(st.pendingPairs ? "译文好了（按你写的中文直译，没有对照手册），正在生成中文对照，对照好了才能发…"
+        : st.checking ? "稿子好了，正在逐段回译、做红线检查，检查完才能发（正文先不能改）…" : "");
+    }).then(() => {
+      if (st.pendingCheck) { const id = st.pendingCheck; st.pendingCheck = null; return followChecks(id); }
+      if (!st.pendingPairs) return;
+      st.pendingPairs = false;
+      return repair();
     });
+  }
+
+  // A draft whose checks never finished: the text as it stands gets them now (see index.html recheck).
+  function recheck() {
+    return busy("正在重新检查…", async key => {
+      const r = await call("/api/reply/recheck", { key, ctx: st.ctx, text: $c("#chatBody", pane).value,
+                                                   notes: $c("#chatNotes", pane).value, feedback_history: st.feedbackLog || [] });
+      if (key !== st.key) return;
+      st.pendingCheck = r.check; st.checking = true; renderDraft($c("#chatBody", pane).value);
+    }).then(() => {
+      if (!st.pendingCheck) return;
+      const id = st.pendingCheck; st.pendingCheck = null;
+      return followChecks(id);
+    });
+  }
+
+  // The checks of a chat draft that came first (v1.2), as in a mail reply: a rewrite replaces the text.
+  async function followChecks(id) {
+    const key = st.key;
+    try {
+      for (;;) {
+        await new Promise(res => setTimeout(res, 1000));
+        if (key !== st.key) return;
+        const r = await call("/api/reply/check?id=" + encodeURIComponent(id));
+        if (key !== st.key) return;
+        if (r.state === "rewriting") { note("发现红线问题，正在改写，改完换成新稿…"); continue; }
+        if (r.state === "failed") { note("中文对照或检查没做完：" + (r.error || "") + "。点“更新对照”再试", true); return; }
+        if (r.state !== "done") continue;
+        const shown = $c("#chatBody", pane).value, rewritten = (r.reply_body || "") !== shown;
+        const { state: _, ...result } = r;
+        st.draft = { ...st.draft, ...result }; st.compliance = r.compliance || {};
+        if (rewritten) st.aiBody = r.reply_body || "";
+        st.pairs = r.pairs; st.checking = false; st.unchecked = false;
+        renderDraft(rewritten ? r.reply_body || "" : shown);
+        note(rewritten ? "发现红线问题，已自动改写成新稿（下面是改好的），核对中文对照无误再发" : "检查做完了，核对中文对照无误再发");
+        return;
+      }
+    } catch (e) { if (key === st.key) note("检查出错：" + e.message, true); }
+    finally {
+      if (st.checking && key === st.key) {  // failed or broken off: still unchecked, said in the draft
+        st.checking = false;
+        const b = $c("#chatBody", pane); if (b) renderDraft(b.value);
+      }
+    }
   }
 
   function renderDraft(text) {
     const d = st.draft, box = $c("#chatDraft", pane);
     const body = el("textarea", { class: "full", id: "chatBody" });
     body.value = text;
+    body.readOnly = !!st.checking;  // its checks are still running (followChecks)
     body.addEventListener("input", () => { st.pairs = null; renderPairs(); });
     const fb = el("input", { type: "text", id: "chatFb", placeholder: "修改意见，比如“语气热情一点”“价格改成两条 150 美元”", maxlength: "1000",
       style: "flex:1;font:inherit;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--text)" });
-    const warn = [...(d.warnings || [])];
+    const warn = [...(st.unchecked && !st.checking ? ["⚠️ 这版还没做完红线检查，点“更新对照”会重新检查，检查完才能发"] : []),
+                  ...(d.warnings || [])];
     box.replaceChildren(...kids(
       el("h3", { class: "note", text: `草稿（${d.reply_language || ""}，每段发成一条消息）` }),
+      d.strategy_zh ? el("p", { class: "note", text: "这次的回法（AI 自己定的）：" + d.strategy_zh }) : null,
       d.notes_zh ? el("p", { class: "note", text: d.notes_zh }) : null,
       ...warn.map(w => el("p", { class: "note err", text: w })),
       d.needs_approval_zh && d.needs_approval_zh !== "无" ? el("p", { class: "note err", text: "发之前要你确认：" + d.needs_approval_zh }) : null,
@@ -450,7 +516,7 @@
     const p = st.pairs;
     const fresh = p && p.ok;
     const parts = text ? text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean).length : 0;
-    const send = el("button", { class: "act primary", type: "button", disabled: !fresh || !parts || st.sendLocked,
+    const send = el("button", { class: "act primary", type: "button", disabled: !fresh || !parts || st.sendLocked || st.checking,
       onclick: () => sendIt() },
       st.conv.channel === "telegram" ? `发到 Telegram（${parts} 条）` : `交给 Discord 发送（${parts} 条）`);
     const table = p ? el("table", { class: "pairs" }, el("tbody", {}, ...p.rows.map((r, i) => {
@@ -469,7 +535,8 @@
         el("button", { class: "act", type: "button", onclick: () => zhEdit() }, "按改过的中文改原文"),
         send),
       p && p.error ? el("p", { class: "note err", text: p.error }) : null,
-      p ? null : el("p", { class: "note err", text: "正文改过了，点“更新对照”核对后才能发" }),
+      p ? null : st.pendingPairs || st.checking ? el("p", { class: "note", text: "正在生成中文对照…" })
+        : el("p", { class: "note err", text: "正文改过了，点“更新对照”核对后才能发" }),
       st.sendLocked ? el("p", { class: "note err", text: "这版可能已经发出了一部分，先看上面的聊天记录；还要补发就重新起草" }) : null,
       table));
   }
@@ -485,9 +552,16 @@
     return draft({ previous_body: body, feedback: fb });
   }
   function repair() {
+    if (st.checking) { note("上一版还在检查，等它做完", true); return; }
+    if (st.unchecked && st.mode !== "translate") return recheck();
     return busy("在核对中文…", async key => {
-      const pairs = await call("/api/reply/pairs", { text: $c("#chatBody", pane).value });
+      const text = $c("#chatBody", pane).value;
+      const pairs = await call("/api/reply/pairs", { text,
+                                                     mode: st.mode === "translate" ? "translate" : "",
+                                                     again: !!(st.pairs && st.pairs.ok) });
       if (key !== st.key) return;
+      // edited while it ran: these rows are of the old text (sending would be refused anyway)
+      if ($c("#chatBody", pane).value !== text) { st.pairs = null; renderPairs(); note("正文改过了，点“更新对照”再核对", true); return; }
       st.pairs = pairs; renderPairs(); note("");
     });
   }

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import glob
 import json
 import os
@@ -26,13 +27,24 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
-ROLES = ("translate", "draft")
+try:
+    import timing
+except ImportError:  # defensive: a copy of this file used on its own (a test of the installer's AI check)
+    timing = None
+
+ROLES = ("translate", "draft")  # the roles install.ps1's AI check tries
+# summary (v1.2, the conversation summaries): on Claude its own default, Sonnet 5.5; on CodeMaker the model of the
+# translate role (MODELS has no entry for it there). settings.json may name one; older settings.json files never do.
+EXTRA_ROLES = ("summary",)
+ALL_ROLES = ROLES + EXTRA_ROLES
 MODELS = {
-    "claude": {"translate": "claude-sonnet-5-5", "draft": "claude-opus-5-5"},
+    "claude": {"translate": "claude-sonnet-5-5", "draft": "claude-opus-5-5", "summary": "claude-sonnet-5-5"},
     "codemaker": {"translate": "gpt-5.6-terra", "draft": "gpt-6.1-sol"},  # CodeMaker offers no Claude models
 }
+EFFORTS = ("low", "medium", "high")  # how hard a call may think; given only where the CLI takes it (supports_effort)
 _codemaker_ids: dict[str, str] = {}  # bare model name -> provider/model, from `codemaker models`
 UNAVAILABLE_MARKERS = ("log in", "login", "/login", "limit", "credit", "overloaded", "authenticat", "quota",
                        "登录", "额度", "版本太旧")
@@ -63,6 +75,7 @@ INJECTED_OPEN = re.compile(r"</?(system-reminder|ip_reminder|user-prompt-submit-
 # Where each call's token counts go, one JSON line per call (app.py sets it to data/llm_usage.jsonl); None: nowhere.
 USAGE_LOG: Path | None = None
 USAGE_LOG_MAX = 5 * 1024 * 1024  # bytes; a longer log is moved to llm_usage.1.jsonl and started again
+CALL_STARTED: ContextVar[float | None] = ContextVar("llm_call_started", default=None)  # perf_counter at complete()
 
 
 def usage_counts(backend: str, obj: dict) -> dict:
@@ -94,6 +107,9 @@ def log_usage(kind: str, backend: str, model: str, counts: dict) -> None:
         if USAGE_LOG.exists() and USAGE_LOG.stat().st_size > USAGE_LOG_MAX:
             os.replace(USAGE_LOG, USAGE_LOG.with_name(USAGE_LOG.stem + ".1" + USAGE_LOG.suffix))
         line = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind, "backend": backend, "model": model, **counts}
+        started = CALL_STARTED.get()
+        if started is not None:  # how long the whole call took, process start included
+            line["seconds"] = round(time.perf_counter() - started, 2)
         with open(USAGE_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
     except OSError:
@@ -119,11 +135,12 @@ class Settings:
         if self.backend not in MODELS:
             raise ValueError(f"未知的 AI 后端：{self.backend}（只支持 claude 或 codemaker）")
         chosen = dict(MODELS[self.backend])
-        chosen.update({k: v for k, v in (models or {}).items() if k in ROLES and v})
-        for role in ROLES:
+        chosen.update({k: v for k, v in (models or {}).items() if k in ALL_ROLES and v})
+        for role in ALL_ROLES:
             env = os.environ.get(f"KOL_{role.upper()}_MODEL")
             if env:
                 chosen[role] = env
+        chosen.setdefault("summary", chosen["translate"])
         self.models = chosen
         self.claude_bin = os.environ.get("KOL_CLAUDE_BIN", claude_bin)
         self.codemaker_bin = os.environ.get("KOL_CODEMAKER_BIN", codemaker_bin)
@@ -317,12 +334,47 @@ def claude_message(user_text: str, files: list[Path]) -> bytes:
     return (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+_help: dict[tuple[str, ...], str] = {}  # (binary, *subcommand) -> its --help text, asked once per run of the app
+_help_locks: dict[tuple[str, ...], asyncio.Lock] = {}
+_no_variant: set[str] = set()          # CodeMaker binaries that refused --variant once
+
+
+async def help_text(binary: str, *sub: str) -> str:
+    """The CLI's own --help (asked once, then remembered; calls at the same moment share one probe): what it takes
+    is read from there, never guessed from an error, since an error can look like a logout and stop the
+    translations (LLMUnavailable). A probe that failed is not remembered: the next call asks again."""
+    key = (binary, *sub)
+    async with _help_locks.setdefault(key, asyncio.Lock()):
+        if key not in _help:
+            try:
+                proc = await asyncio.create_subprocess_exec(binary, *sub, "--help", stdin=asyncio.subprocess.DEVNULL,
+                                                            env={**os.environ, **NO_GIT_PROMPTS},
+                                                            stdout=asyncio.subprocess.PIPE,
+                                                            stderr=asyncio.subprocess.PIPE)
+                out, err = await _communicate(proc, None, 60, "help")
+            except (OSError, LLMError):
+                return ""
+            _help[key] = (out + err).decode("utf-8", "replace")
+    return _help[key]
+
+
+async def supports_effort(backend: str, binary: str) -> bool:
+    """Claude Code: --effort. CodeMaker (an opencode fork): --variant on `run`, where its version has it."""
+    if backend == "claude":
+        return "--effort" in await help_text(binary)
+    return binary not in _no_variant and "--variant" in await help_text(binary, "run")
+
+
 async def complete(settings: Settings, system_prompt: str, user_text: str, schema: dict, role: str,
-                   timeout: int, files: list[Path] | None = None, kind: str = "other") -> dict:
+                   timeout: int, files: list[Path] | None = None, kind: str = "other",
+                   effort: str | None = None) -> dict:
     """Run one call and return the JSON object the schema describes, scrubbed of injected reminder blocks.
-    files: images or PDFs shown to the model along with user_text. kind: what the call is for, in the usage log."""
-    if role not in ROLES:
+    files: images or PDFs shown to the model along with user_text. kind: what the call is for, in the usage log.
+    effort: low, medium or high, for a CLI that takes it; otherwise the model's own default (nothing passed)."""
+    if role not in ALL_ROLES:
         raise ValueError(role)
+    if effort is not None and effort not in EFFORTS:
+        raise ValueError(effort)
     files = [Path(f) for f in files or []]
     for f in files:
         file_type(f)
@@ -331,13 +383,21 @@ async def complete(settings: Settings, system_prompt: str, user_text: str, schem
         raise LLMUnavailable(f"找不到 {settings.label()} 命令行")
     model = settings.models[role]
     settings.workdir.mkdir(parents=True, exist_ok=True)
-    if settings.backend == "claude":
-        result = await _claude(binary, model, system_prompt, user_text, schema, settings.workdir, timeout, files,
-                               kind=kind)
-    else:
-        result = await _codemaker(binary, model, system_prompt, user_text, schema, settings.workdir, timeout, files,
-                                  kind=kind)
-    return check_required(scrub(result), schema)
+    token = CALL_STARTED.set(time.perf_counter())
+    try:
+        if effort and not await supports_effort(settings.backend, binary):
+            effort = None
+        tag = f"{settings.backend}:{role}" + (f":{effort}" if effort else "")
+        with timing.measure("llm", kind, tag=tag) if timing else contextlib.nullcontext():
+            if settings.backend == "claude":
+                result = await _claude(binary, model, system_prompt, user_text, schema, settings.workdir, timeout,
+                                       files, kind=kind, effort=effort)
+            else:
+                result = await _codemaker_effort(binary, model, system_prompt, user_text, schema, settings.workdir,
+                                                 timeout, files, kind=kind, variant=effort)
+            return check_required(scrub(result), schema)
+    finally:
+        CALL_STARTED.reset(token)
 
 
 async def _communicate(proc, data: bytes | None, timeout: int, label: str) -> tuple[bytes, bytes]:
@@ -352,7 +412,7 @@ async def _communicate(proc, data: bytes | None, timeout: int, label: str) -> tu
 
 
 async def _claude(binary: str, model: str, system_prompt: str, user_text: str, schema: dict, cwd: Path,
-                  timeout: int, files: list[Path] | None = None, kind: str = "other") -> dict:
+                  timeout: int, files: list[Path] | None = None, kind: str = "other", effort: str | None = None) -> dict:
     # The prompt (with the whole playbook) goes through a private file: a command line is readable by other local
     # processes and Windows caps it at 32K characters.
     prompt_file = cwd / f"prompt-{secrets.token_hex(6)}.md"
@@ -366,6 +426,7 @@ async def _claude(binary: str, model: str, system_prompt: str, user_text: str, s
         proc = await asyncio.create_subprocess_exec(
             binary, "-p",
             "--model", model,
+            *(["--effort", effort] if effort else []),
             "--tools", "",
             "--disallowedTools", "mcp__*",
             "--strict-mcp-config",
@@ -440,8 +501,27 @@ async def codemaker_model_id(binary: str, model: str) -> str:
     return ids[0]
 
 
+async def _codemaker_effort(binary: str, model: str, system_prompt: str, user_text: str, schema: dict,
+                            workdir: Path, timeout: int, files: list[Path] | None = None, kind: str = "other",
+                            variant: str | None = None) -> dict:
+    """_codemaker with a reasoning variant. Whether a model has that variant, --help cannot say, and what a real
+    CodeMaker answers when it has not is not known here: so a call with a variant that fails in any way runs once
+    more without it, before its error can count as "the AI is unavailable". When that second run works, the variant
+    was the trouble, and this CodeMaker gets none from here on; when it fails too, its own error is raised."""
+    if not variant:
+        return await _codemaker(binary, model, system_prompt, user_text, schema, workdir, timeout, files, kind=kind)
+    try:
+        return await _codemaker(binary, model, system_prompt, user_text, schema, workdir, timeout, files, kind=kind,
+                                variant=variant)
+    except LLMError:
+        result = await _codemaker(binary, model, system_prompt, user_text, schema, workdir, timeout, files, kind=kind)
+        _no_variant.add(binary)
+        return result
+
+
 async def _codemaker(binary: str, model: str, system_prompt: str, user_text: str, schema: dict, workdir: Path,
-                     timeout: int, files: list[Path] | None = None, kind: str = "other") -> dict:
+                     timeout: int, files: list[Path] | None = None, kind: str = "other",
+                     variant: str | None = None) -> dict:
     model = await codemaker_model_id(binary, model)
     # The agent (system prompt, no tools) is defined in a codemaker.json of a fresh folder per call, so parallel
     # calls never share a prompt and nothing is left in a project folder. It replaces the default agent "build"
@@ -464,7 +544,8 @@ async def _codemaker(binary: str, model: str, system_prompt: str, user_text: str
     session_id = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            binary, "run", "--pure", "-m", model, "--format", "json", "--dir", str(run_dir),
+            binary, "run", "--pure", "-m", model, *(["--variant", variant] if variant else []),
+            "--format", "json", "--dir", str(run_dir),
             # --file=PATH, never "--file PATH": the option takes several values and would swallow a message.
             *[f"--file={Path(f).resolve()}" for f in files or []],
             cwd=str(run_dir), env={**os.environ, **NO_GIT_PROMPTS},

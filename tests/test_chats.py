@@ -2,6 +2,7 @@
 to KOL总表 rows, written to 沟通记录 only when linked, and replies that only go out verified and unchanged."""
 
 import asyncio
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -455,6 +456,101 @@ def test_popo_sync_counts_any_recent_run_and_its_own_tries(store, tmp_path, monk
     os.utime(state_file, (old, old))
     store.set_kv("popo_tried_at", datetime.now(app.autoreply.TZ).isoformat())  # a try of ours that failed
     assert datetime.now(timezone.utc) - app.popo_last_run() < timedelta(minutes=1)
+
+
+def popo_item(pid, batch, doc, kol, header):
+    return {"id": pid, "batch": batch, "doc": doc, "sheet": "0", "kol": kol, "header": header, "old": "", "new": "x"}
+
+
+def test_a_popo_card_gets_more_time_for_each_sheet_it_touches(tmp_path, monkeypatch):
+    """12-03: one card over 建联表-弃用, 建联表 and 流量归因 ran past a flat 7 minutes and was killed."""
+    monkeypatch.setattr(app, "POPO_SYNC", tmp_path / "popo_sync.py")
+    (tmp_path / "popo_sync_pending.json").write_text(json.dumps([
+        popo_item("aaaaa1", "b11111", "old", "A", "进度"), popo_item("aaaaa2", "b11111", "old", "B", "进度"),
+        popo_item("aaaaa3", "b11111", "new", "A", "报价"), popo_item("aaaaa4", "b11111", "attr", "A", "地区"),
+        popo_item("aaaaa5", "b22222", "attr", "C", "地区")]), encoding="utf-8")
+    base, per = app.POPO_DECIDE_BASE, app.POPO_DECIDE_PER_SHEET
+    assert app.popo_decide_seconds(app.popo_card("b11111")) == base + 3 * per
+    assert app.popo_decide_seconds(app.popo_card("aaaaa5")) == base + per
+    assert app.popo_decide_seconds(app.popo_card("bfffff")) == base + per  # gone already: popo_sync says so quickly
+    (tmp_path / "popo_sync_pending.json").write_text("not json", encoding="utf-8")
+    assert app.popo_card("b11111") == []
+
+
+class PopoBot:
+    def __init__(self):
+        self.answers = []
+
+    async def answer(self, qid, text=""):
+        self.answers.append(text)
+
+
+def run_popo_button(tmp_path, monkeypatch, script_body, which="b11111"):
+    script = tmp_path / "popo_sync.py"  # stands in for kol-sheet\popo_sync.py
+    script.write_text(script_body, encoding="utf-8")
+    (tmp_path / "popo_sync_pending.json").write_text(json.dumps([
+        popo_item("aaaaa1", "b11111", "new", "KestrelPlays", "报价"),
+        popo_item("aaaaa2", "b11111", "attr", "Tamsin Ode", "地区"),
+        popo_item("aaaaa3", "b11111", "attr", "Moss314", "地区")]), encoding="utf-8")
+    monkeypatch.setattr(app, "POPO_SYNC", script)
+    monkeypatch.setattr(app, "SHEET_PYTHON", sys.executable)
+    monkeypatch.setattr(app, "SHEET_ENV", None)
+    monkeypatch.setattr(app, "POPO_PROGRESS_DIR", tmp_path / "progress")
+    told = []
+
+    async def tell_owner(text, buttons=None, case_id=None, reply_to=None):
+        told.append((text, reply_to))
+        return []
+    monkeypatch.setattr(app, "tell_owner", tell_owner)
+    asyncio.run(app.on_popo_button(PopoBot(), {"id": "q1"}, ["popo", "y", which], 77))
+    return told
+
+
+PROGRESS_THEN_HANG = """import json, sys, time
+args = sys.argv[1:]
+progress = args[args.index("--progress") + 1]
+open(sys.argv[0] + ".args", "w", encoding="utf-8").write(json.dumps(args))
+json.dump({"done": [{"id": "aaaaa1", "kol": "KestrelPlays", "header": "报价", "result": "已改"}], "not_done": []},
+          open(progress, "w", encoding="utf-8"), ensure_ascii=False)
+time.sleep(120)
+"""
+
+
+def test_a_popo_button_that_runs_out_of_time_still_reports_what_it_settled(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "POPO_DECIDE_BASE", 0)
+    monkeypatch.setattr(app, "POPO_DECIDE_PER_SHEET", 6)  # two sheets on the card: 12 s, room for a cold start
+    started = datetime.now()
+    told = run_popo_button(tmp_path, monkeypatch, PROGRESS_THEN_HANG)
+    assert datetime.now() - started < timedelta(seconds=60)  # stopped, not waited out
+    (text, reply_to), = told
+    assert reply_to == 77
+    assert "没跑完，已经停掉" in text
+    assert "KestrelPlays · 报价：已改" in text
+    lines = text.split("\n")
+    left = lines[lines.index(next(x for x in lines if x.startswith("没处理完的"))) + 1:]
+    assert left == ["Tamsin Ode · 地区", "Moss314 · 地区"]
+    args = json.loads(Path(str(tmp_path / "popo_sync.py") + ".args").read_text(encoding="utf-8"))
+    assert args[:3] == ["decide", "y", "b11111"]
+    assert not Path(args[args.index("--progress") + 1]).exists()  # the progress file is cleaned up
+
+
+def test_a_popo_run_that_would_not_stop_is_not_reported_as_stopped(tmp_path):
+    card = [popo_item("aaaaa1", "b11111", "new", "KestrelPlays", "报价")]
+    text = app.popo_stopped_note(600, card, tmp_path / "missing.json", stopped=False)
+    assert "没停下来" in text and "先别再点" in text and "已经停掉" not in text
+    text = app.popo_stopped_note(600, card, tmp_path / "missing.json")  # stopped, nothing reported by popo_sync
+    assert text.split("\n") == ["POPO 同步超过 10 分钟没跑完，已经停掉。",
+                                "没处理完的，还在待确认里（可以稍后再点一次，再点时会先核对表上的值，已经写进去的不会重复写）",
+                                "KestrelPlays · 报价"]
+
+
+def test_a_popo_button_that_finishes_reports_every_line(tmp_path, monkeypatch):
+    body = ("import json, sys\nargs = sys.argv[1:]\nopen(args[args.index('--progress') + 1], 'w').write('{}')\n"
+            "print(json.dumps({'status': 'ok', 'done': [{'kol': 'KestrelPlays', 'header': '报价', 'result': '已改'}],"
+            " 'not_done': [{'kol': 'Moss314', 'header': '地区', 'result': '找不到那一行或那一列，没改'}]}))\n")
+    told = run_popo_button(tmp_path, monkeypatch, body)
+    assert told == [("POPO 同步\nKestrelPlays · 报价：已改\nMoss314 · 地区：找不到那一行或那一列，没改", 77)]
+    assert not list((tmp_path / "progress").glob("*"))  # the progress file is cleaned up
 
 
 def test_only_one_to_one_chats_with_people_count():

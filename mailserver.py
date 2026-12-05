@@ -31,6 +31,7 @@ import mimetypes
 import os
 import re
 import sys
+import time
 from email.message import Message
 from email.mime.base import MIMEBase
 from email.mime.image import MIMEImage
@@ -749,6 +750,200 @@ def add_whole_tool():
         return {"saved": saved, "skipped": skipped}
 
     WHOLE_TOOLS.append(kolmail_save_parts)
+    add_batch_tool()
+
+
+# ---------------------------------------------------------------- several mails with one login (v1.2)
+# Every call of mcp-email-server opens its own IMAP connection and logs in: 2.4 s (median, 2026-12) before any work,
+# while reading one mail takes a few tenths. kolmail_get_emails reads several mails of one folder on ONE connection.
+# The connection lives for this call only and is never handed on: after anything unexpected (an error, a timeout, an
+# answer for another UID, a cancelled call) it is dropped at once, not logged out and not used again, so a late
+# answer can never be taken for the next mail's. What was not read by then comes back in failed_ids, for the caller
+# to read one by one. A mail bigger than BATCH_BIG_BYTES is left to that single read too (too_big_ids), so one big
+# attachment cannot hold up the rest. Mails are never marked read.
+
+BATCH_MAX = 30                      # UIDs per call
+BATCH_BIG_BYTES = 2 * 1024 * 1024   # bigger mails are read one by one
+BATCH_STEP_TIMEOUT = 60             # seconds for one IMAP command of a batch
+BATCH_DEADLINE = 100                # seconds a batch may take: past it no new mail is asked for (the caller gives up
+                                    # on the call at 150 s and reads the rest one by one; this must stop before that)
+UID_ITEM = re.compile(rb"\bUID\s+(\d+)", re.IGNORECASE)
+SIZE_ITEM = re.compile(rb"\bRFC822\.SIZE\s+(\d+)", re.IGNORECASE)
+FETCH_LINE = re.compile(rb"^\s*(?:\*\s+)?\d+\s+FETCH\b", re.IGNORECASE)
+BODY_MARK = re.compile(rb"BODY(?:\.PEEK)?\[\]|RFC822\b(?!\.)", re.IGNORECASE)
+BATCH_NEEDS = ("_connect_imap", "_abort_imap_connection", "_extract_raw_email", "_parse_email_data",
+               "_extract_message_flags", "_batch_fetch_senders")
+BATCH_NEEDS_MODULE = ("_imap_login", "_send_imap_id", "_quote_mailbox", "_raise_for_imap_error", "sender_allowed",
+                      "validate_imap_uid", "MAX_RAW_EMAIL_BYTES")
+
+
+class BatchBroken(Exception):
+    """The connection of a batch can no longer be trusted: it is dropped."""
+
+
+def batch_supported(classic) -> list[str]:
+    """What kolmail_get_emails needs of mcp-email-server and this version lacks ([] when it has everything)."""
+    client = getattr(classic, "EmailClient", None)
+    missing = [f"EmailClient.{n}" for n in BATCH_NEEDS if not hasattr(client, n)]
+    return missing + [n for n in BATCH_NEEDS_MODULE if not hasattr(classic, n)]
+
+
+def fetch_lines(data) -> list[bytes]:
+    """The response lines of an answer that are FETCH lines. aioimaplib hands a literal (the mail itself) over as a
+    bytearray and the lines as bytes: a mail whose text starts like "1 FETCH (UID 9" is never taken for a line."""
+    return [x for x in data or [] if type(x) is bytes and FETCH_LINE.match(x)]
+
+
+def batch_sizes(data) -> dict[str, int]:
+    """{uid: size} from the answer of UID FETCH <uids> (UID RFC822.SIZE)."""
+    out = {}
+    for line in fetch_lines(data):
+        uid, size = UID_ITEM.search(line), SIZE_ITEM.search(line)
+        if uid and size:
+            out[uid.group(1).decode()] = int(size.group(1))
+    return out
+
+
+def same_uid(data, uid: str) -> bool:
+    """The answer is about this UID: the FETCH line that carries the mail (the line right before the literal, or
+    the line right after it, where some servers put the UID) names this UID, and no FETCH line names another (an
+    unsolicited FETCH of flags for another message names none, or this answer is not trusted)."""
+    items = list(data or [])
+    named = [m.group(1).decode() for line in fetch_lines(items) if (m := UID_ITEM.search(line))]
+    if any(n != uid for n in named):
+        return False
+    for i, line in enumerate(items[:-1]):
+        if type(line) is bytes and FETCH_LINE.match(line) and BODY_MARK.search(line) \
+                and isinstance(items[i + 1], (bytes, bytearray)) and type(items[i + 1]) is not bytes:
+            own = UID_ITEM.search(line)
+            after = items[i + 2] if i + 2 < len(items) and type(items[i + 2]) is bytes else b""
+            own = own or UID_ITEM.search(after)
+            return bool(own) and own.group(1).decode() == uid
+    return False
+
+
+async def _step(coro, what: str):
+    try:
+        return await asyncio.wait_for(coro, BATCH_STEP_TIMEOUT)
+    except asyncio.TimeoutError as e:
+        raise BatchBroken(f"{what}: no answer in {BATCH_STEP_TIMEOUT} s") from e
+
+
+async def batch_read(classic, client, mailbox: str, uids: list[str], allowed: list[str] | None,
+                     max_body_length: int, big: int = BATCH_BIG_BYTES) -> dict:
+    """{emails: [raw parsed dicts], failed_ids, too_big_ids, gone_ids} for these UIDs of one folder, on one
+    connection (see above). An error before the first mail (login, select) is raised: nothing was read."""
+    for uid in uids:
+        classic.validate_imap_uid(uid)
+    emails, too_big, gone = [], [], []
+    done: set[str] = set()
+    imap = await client._connect_imap()
+    clean = False
+    try:
+        await _step(classic._imap_login(imap, client.email_server.user_name,
+                                        client.email_server.password.get_secret_value()), "LOGIN")
+        await _step(classic._send_imap_id(imap), "ID")
+        response = await _step(imap.select(classic._quote_mailbox(mailbox)), "SELECT")
+        classic._raise_for_imap_error(response, f"SELECT mailbox {mailbox}")
+        response = await _step(imap.uid("fetch", ",".join(uids), "(UID RFC822.SIZE)"), "FETCH sizes")
+        classic._raise_for_imap_error(response, "FETCH sizes")
+        sizes = batch_sizes(response.lines)
+        senders = await _step(client._batch_fetch_senders(imap, list(uids)), "FETCH senders") if allowed else {}
+        started = time.monotonic()
+        try:
+            for uid in uids:
+                if time.monotonic() - started > BATCH_DEADLINE:
+                    break  # no command is pending: the rest goes back to the single reads, the connection is clean
+                if uid not in sizes:
+                    gone.append(uid)  # moved or deleted: no such UID in this folder now
+                    done.add(uid)
+                    continue
+                if sizes[uid] > big:
+                    too_big.append(uid)
+                    done.add(uid)
+                    continue
+                if allowed and not classic.sender_allowed(senders.get(uid, ""), allowed):
+                    gone.append(uid)  # as the single read: indistinguishable from a missing one
+                    done.add(uid)
+                    continue
+                response = await _step(imap.uid("fetch", uid, "(UID FLAGS BODY.PEEK[])"), f"FETCH {uid}")
+                classic._raise_for_imap_error(response, f"FETCH {uid}")
+                if not same_uid(response.lines, uid):
+                    raise BatchBroken(f"FETCH {uid}: the answer is about another message")
+                raw = client._extract_raw_email(response.lines)
+                if not raw or len(raw) > classic.MAX_RAW_EMAIL_BYTES:
+                    raise BatchBroken(f"FETCH {uid}: no message in the answer")
+                try:
+                    data = client._parse_email_data(raw, uid, body_offset=0, max_body_length=max_body_length)
+                except Exception:  # noqa: BLE001  this mail cannot be parsed, as the single read finds: not a broken
+                    gone.append(uid)  # connection, so the batch goes on (the single read would return nothing too)
+                    done.add(uid)
+                    continue
+                data["_flags"] = client._extract_message_flags(response.lines)
+                emails.append(data)
+                done.add(uid)
+            clean = True
+        except Exception as e:  # noqa: BLE001  what was read stays read; the rest goes back to single reads
+            print(f"kol-mail: batch read stopped in {mailbox}: {type(e).__name__}", file=sys.stderr)
+    finally:
+        if clean:
+            try:
+                await asyncio.wait_for(imap.logout(), 10)
+            except BaseException:  # the work is done; the connection is dropped (also when cancelled now)
+                await client._abort_imap_connection(imap)
+                raise
+        else:
+            await client._abort_imap_connection(imap)
+    return {"emails": emails, "failed_ids": [u for u in uids if u not in done], "too_big_ids": too_big,
+            "gone_ids": gone}
+
+
+def add_batch_tool():
+    from mcp_email_server import app as server
+    from mcp_email_server.emails import classic
+    from mcp_email_server.runtime import get_application_runtime
+    from pydantic import TypeAdapter
+
+    missing = batch_supported(classic)
+    if missing:  # app.py then reads one by one, as before
+        print(f"kol-mail: kolmail_get_emails off, mcp-email-server lacks {', '.join(missing)}", file=sys.stderr)
+        return
+
+    @server.mcp.tool(
+        description="KOL Mail: several mails of one folder with ONE login, each as kolmail_get_email gives it. "
+                    "Mails not read (an error stops the batch), bigger than 2 MB, or gone are listed in "
+                    "failed_ids, too_big_ids and gone_ids. Never marks a mail read.",
+        annotations=server._READ_ONLY_REMOTE,
+    )
+    async def kolmail_get_emails(account_name: str, email_ids: list[str], mailbox: str = "INBOX",
+                                 max_body_length: int = 30000) -> dict:
+        uids = list(dict.fromkeys(str(i) for i in email_ids))
+        if not uids or len(uids) > BATCH_MAX:
+            raise ValueError(f"email_ids: 1 to {BATCH_MAX} UIDs")
+        service = get_application_runtime().reads.content
+        account = service._accounts.resolve(account_name)
+        access = service._providers.open(account.account_name, expected_mode=account.mode)
+        handler = getattr(access.provider, "_handler", None)
+        if handler is None:
+            raise RuntimeError("this account type cannot be read whole")
+        token = WANT_EXTRAS.set(True)
+        try:
+            got = await batch_read(classic, handler.incoming_client, mailbox, uids,
+                                   list(access.account.allowed_senders), max_body_length)
+        finally:
+            WANT_EXTRAS.reset(token)
+
+        def shaped(data):
+            return {"email_id": data["email_id"], "message_id": data.get("message_id"),
+                    "in_reply_to": data.get("in_reply_to"), "references": data.get("references"),
+                    "subject": data.get("subject"), "sender": data.get("from"), "recipients": data.get("to") or [],
+                    "date": TypeAdapter(type(data.get("date"))).dump_python(data.get("date"), mode="json")
+                    if data.get("date") is not None else None,
+                    "body": data.get("body") or "", "attachments": data.get("attachments") or [],
+                    "kolmail": data.get("kolmail") or {}}
+        return {**got, "emails": [shaped(d) for d in got["emails"]]}
+
+    WHOLE_TOOLS.append(kolmail_get_emails)
 
 
 # ---------------------------------------------------------------- catalog files a killed server left behind

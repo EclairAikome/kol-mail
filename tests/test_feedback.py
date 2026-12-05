@@ -1,4 +1,4 @@
-"""The corner feedback button as the page uses it: /api/feedback posts the text to the POPO robot webhook."""
+"""The 反馈 button as the page uses it: /api/feedback posts the text to the POPO robot webhook."""
 
 import json
 import sys
@@ -18,7 +18,7 @@ PAGE = {"x-kol-mail": "1", "origin": "http://127.0.0.1:8765"}
 
 
 @pytest.fixture
-def robot(monkeypatch):
+def robot(monkeypatch, tmp_path):
     """Stand-in for the POPO robot: records what was posted and answers like POPO does."""
     seen = {"answer": (200, {"errcode": 0, "errmsg": "ok"}), "posts": []}
 
@@ -32,6 +32,7 @@ def robot(monkeypatch):
                         lambda **k: real(transport=httpx.MockTransport(handle), **k))
     monkeypatch.setitem(app.CFG, "feedback", {"popo_webhook": HOOK, "body_key": "message"})
     monkeypatch.setattr(app, "feedback_limit", feedback.Limiter())
+    monkeypatch.setattr(app, "FEEDBACK_OUTBOX", feedback.Outbox(tmp_path / "feedback_outbox.json"))
     return seen
 
 
@@ -55,8 +56,8 @@ def test_status_tells_the_page_the_button_works(robot):
     assert r.json()["feedback_ready"] is True
 
 
-def test_popo_refusal_is_shown(robot):
+def test_popo_refusal_is_shown_and_the_text_waits(robot):
     robot["answer"] = (200, {"errcode": 1, "errmsg": "keywords not in content"})
     r = client().post("/api/feedback", json={"text": "hi", "kind": "idea"}, headers=PAGE)
-    assert r.status_code == 502
-    assert "POPO 拒收" in r.json()["error"]
+    assert r.status_code == 200 and r.json()["queued"] is True
+    assert "POPO 拒收" in r.json()["note"]

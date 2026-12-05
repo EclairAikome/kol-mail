@@ -80,6 +80,9 @@ import mailfind  # noqa: E402
 import searchmatch  # noqa: E402
 import signature  # noqa: E402
 import folders  # noqa: E402
+import timing  # noqa: E402
+import mailstore  # noqa: E402
+import convsummary  # noqa: E402
 from sheet import popogrid  # noqa: E402  (a POPO 在线表格 as the KOL sheet)
 from sheet import googlegrid  # noqa: E402  (a colleague's own Google 表格 as the KOL sheet)
 
@@ -170,11 +173,21 @@ TG_SERVICE_CHATS = {777000, 42777}  # Telegram's own notification accounts
 TG_HISTORY = 50  # messages of a chat read for an off-hours case (the AI draft sees all of them)
 AI = llm.Settings(backend=CFG["llm"]["backend"], models=CFG["llm"]["models"], claude_bin=CFG["llm"]["claude_bin"],
                   codemaker_bin=CFG["llm"]["codemaker_bin"], workdir=CLAUDE_CWD)
-# errors on this machine go to the maintainer's POPO group on their own (off in a dev copy or without a webhook)
-autoreport.configure(CFG["feedback"].get("popo_webhook") or "", config.version(), DATA / "autoreport.json",
-                     body_key=CFG["feedback"].get("body_key") or "message",
-                     who=f'{IDENTITY.get("name") or "?"} <{CFG["mail"].get("address") or "还没登录邮箱"}>',
-                     context=lambda: [f"AI {AI.label()} {AI.binary() or '（没找到命令行）'}"])
+def feedback_address() -> tuple[str, str]:
+    """The POPO robot address and where it came from: settings.json ("settings"), else the release ("release")."""
+    return feedback.address(CFG["feedback"].get("popo_webhook"), BASE)
+
+
+def apply_feedback_address():
+    """Errors on this machine go to the maintainer's POPO group on their own, through the same address as the 反馈
+    button (off in a dev copy or without an address). Called again when the 设置 page changes the address."""
+    autoreport.configure(feedback_address()[0], config.version(), DATA / "autoreport.json",
+                         body_key=CFG["feedback"].get("body_key") or "message",
+                         who=f'{IDENTITY.get("name") or "?"} <{CFG["mail"].get("address") or "还没登录邮箱"}>',
+                         context=lambda: [f"AI {AI.label()} {AI.binary() or '（没找到命令行）'}"])
+
+
+apply_feedback_address()
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
 BOUNCE_ADDRESS_MARKERS = ("amazonses.com", "mailer-daemon", "postmaster")
@@ -530,7 +543,8 @@ class MailBridge:
                 if session is None:  # dropped while this call waited for its turn
                     raise NotReady(self.error or f"{self.label}未就绪")
                 base = {"account_name": current_account.get()} if self.base_args is None else self.base_args
-                result = await asyncio.wait_for(session.call_tool(tool, {**base, **args}), timeout)
+                with timing.measure("mail", tool, tag=self.name):
+                    result = await asyncio.wait_for(session.call_tool(tool, {**base, **args}), timeout)
         except asyncio.TimeoutError as e:
             if self.parallel > 1:
                 # One slow call (a big full-text search) says nothing about the child; keep the others running.
@@ -630,13 +644,46 @@ class MailBridge:
         emails = data.get("emails") or []
         if not emails:
             raise MessageGone("邮件不存在，可能已被移动到其他文件夹，请刷新列表")
-        msg = emails[0]
-        whole = msg.get("kolmail")
-        if isinstance(whole, dict) and whole.get("html"):
-            # sanitized once, off the event loop, and only the sanitized HTML is kept (the body cache holds it)
-            whole["html"] = await asyncio.to_thread(mailhtml.sanitize, str(whole["html"]))
-            whole["sanitized"] = True
-        return msg
+        return await sanitized(emails[0])
+
+    batch_missing = False  # the running mail server has no kolmail_get_emails (an older KOL Mail started it)
+
+    async def get_messages(self, mailbox: str, ids: list[str], max_body: int = 30000
+                           ) -> tuple[dict[str, dict], list[str], set[str]]:
+        """Several mails of one folder with one login each BATCH_SIZE (kolmail_get_emails, v1.2): (the mails read,
+        by UID; the UIDs still to read one by one; the UIDs not in the folder any more). Off (KOL_BATCH_READ=0), on
+        a server without the tool or for a single mail, everything is left to the single reads, as before."""
+        ids = list(dict.fromkeys(str(i) for i in ids))
+        if not (BATCH_READ and HTML_MAIL and self.base_args is None and not MailBridge.whole_missing
+                and not MailBridge.batch_missing) or len(ids) < 2:
+            return {}, ids, set()
+        out: dict[str, dict] = {}
+        rest: list[str] = []
+        gone: set[str] = set()
+        for start in range(0, len(ids), BATCH_SIZE):
+            chunk = ids[start:start + BATCH_SIZE]
+            if MailBridge.batch_missing:
+                rest += chunk
+                continue
+            try:
+                data = await self.call("kolmail_get_emails", timeout=BATCH_TIMEOUT, mailbox=mailbox,
+                                       email_ids=chunk, max_body_length=max_body)
+            except NotReady:  # reconnecting: the caller waits or gives up, as for a single read
+                raise
+            except MailError as e:
+                if re.search(r"unknown tool", str(e), re.I):
+                    MailBridge.batch_missing = True
+                    log("batch reading unavailable", err_text(e))
+                else:
+                    log("batch read failed", f"{len(chunk)} mail(s):", err_text(e))
+                rest += chunk
+                continue
+            for msg in data.get("emails") or []:
+                if isinstance(msg, dict) and str(msg.get("email_id")) in chunk:
+                    out[str(msg["email_id"])] = await sanitized(msg)
+            gone |= {str(u) for u in data.get("gone_ids") or []} & set(chunk)
+            rest += [u for u in chunk if u not in out and u not in gone]
+        return out, rest, gone
 
     async def mark_read(self, mailbox: str, email_id: str) -> None:
         data = await self.call("mark_emails_as_read", mailbox=mailbox, email_ids=[email_id])
@@ -762,13 +809,41 @@ def call_kind(kind: str) -> None:
     LLM_KIND.set(kind)
 
 
+# How hard the translating calls think (option e of the v1.2 plan, the owner's yes of 2026-12-05). Claude Code takes
+# --effort; CodeMaker takes it as --variant where its version has one, otherwise the model's own default
+# (llm.supports_effort). The drafting calls keep the CLI's default.
+TRANSLATE_EFFORT = "medium"  # an incoming mail or chat message into Chinese
+CHECK_EFFORT = "low"         # the back-translation of an outgoing text, paragraph by paragraph (verified anyway)
+
+
+LLM_EFFORT: contextvars.ContextVar[str | None] = contextvars.ContextVar("llm_effort", default=None)
+
+
+def call_effort(effort: str | None) -> None:
+    """How hard the next model call of this task thinks (llm.EFFORTS); it applies to that one call only."""
+    LLM_EFFORT.set(effort)
+
+
+async def sanitized(msg: dict) -> dict:
+    """A mail as the server gave it, its HTML sanitized once, off the event loop: only the sanitized HTML is kept
+    (the body cache holds it)."""
+    whole = msg.get("kolmail")
+    if isinstance(whole, dict) and whole.get("html") and not whole.get("sanitized"):
+        whole["html"] = await asyncio.to_thread(mailhtml.sanitize, str(whole["html"]))
+        whole["sanitized"] = True
+    return msg
+
+
 async def run_claude(system_prompt: str, user_text: str, schema: dict, model: str, timeout: int,
                      files: list[Path] | None = None) -> dict:
     """model is a role (TRANSLATE_MODEL or DRAFT_MODEL); the backend and the actual model come from settings.
-    files: checked images or PDFs the model is shown."""
-    kind = LLM_KIND.get()
+    files: checked images or PDFs the model is shown. call_kind and call_effort before it say what the call is for
+    and how hard it thinks."""
+    kind, effort = LLM_KIND.get(), LLM_EFFORT.get()
     LLM_KIND.set("other")  # a call that does not say what it is for is counted as "other", never as the last one
-    return await llm.complete(AI, system_prompt, user_text, schema, model, timeout, files=files, kind=kind)
+    LLM_EFFORT.set(None)
+    return await llm.complete(AI, system_prompt, user_text, schema, model, timeout, files=files, kind=kind,
+                              effort=effort)
 
 
 TRANSLATE_SYSTEM = """You are a translation engine for a Chinese marketing manager who negotiates with overseas influencers (KOLs).
@@ -911,6 +986,10 @@ async def telegram_speedup():
 # 2.5-10 s over this link. The UI reads from these caches and the bg session keeps them warm.
 
 LIST_FRESH = 30          # seconds a cached list is fresh enough to skip revalidation
+BATCH_READ = os.environ.get("KOL_BATCH_READ", "1") != "0"  # several mails with one login (v1.2); 0: one by one
+BATCH_SIZE = 20          # mails per kolmail_get_emails call
+BATCH_TIMEOUT = 150      # seconds for one such call (mailserver.py gives up on a single command after 60)
+MAILSTORE = os.environ.get("KOL_MAILSTORE", "1") != "0"  # bodies kept on disk (v1.2, the owner's yes of 2026-12-05)
 BODY_CACHE_MAX = 1000    # enough for the conversations of page 1 of the five indexed folders plus browsing
 
 
@@ -1157,11 +1236,65 @@ async def fetch_folders(bridge: MailBridge) -> list[str]:
 
 def cached_body(key: tuple[str, str]) -> dict | None:
     """A body the cache holds, unless it lacks what a whole read gives (an older read, or the patched server was
-    missing then) while the patched server could give it now: that one is read again."""
+    missing then) while the patched server could give it now: that one is read again. Not in memory, it may come
+    from the mail store: only while the folder index still lists that UID with the same Message-ID and the store
+    kept it whole, sanitized by the current rules (stored_body)."""
     msg = bodies.get(key)
+    if msg is None:
+        msg = stored_body(key)
+        if msg is not None:
+            bodies[key] = msg
+            while len(bodies) > BODY_CACHE_MAX:
+                bodies.popitem(last=False)
     if msg is None or ("kolmail" not in msg and HTML_MAIL and not MailBridge.whole_missing):
         return None
     return msg
+
+
+def stored_body(key: tuple[str, str]) -> dict | None:
+    s = store()
+    if s is None:
+        return None
+    meta = next((e for e in (folder_index.get(key[0]) or (0, []))[1] if str(e.get("email_id")) == key[1]), None)
+    if not meta or not meta.get("message_id"):
+        return None  # not in the folder index (moved, deleted, or never listed): read it from the server
+    try:
+        return s.whole(current_account.get(), key[0], key[1], meta.get("message_id"), mailhtml.SANITIZER_VERSION)
+    except Exception as e:  # noqa: BLE001  the store is a cache
+        log("mail store read failed", err_text(e))
+        return None
+
+
+def known_text(key: tuple[str, str]) -> str:
+    """A mail's text for search, summaries and drafts: the body cache, else the store (text-only rows too)."""
+    msg = bodies.get(key)
+    if msg is not None:
+        return msg.get("body") or ""
+    s = store()
+    if s is None:
+        return ""
+    try:
+        row = s.text(current_account.get(), *key)
+    except Exception:  # noqa: BLE001
+        return ""
+    return (row or {}).get("body") or ""
+
+
+def keep_on_disk(key: tuple[str, str], msg: dict) -> None:
+    s = store()
+    if s is None:
+        return
+    try:
+        s.put(current_account.get(), key[0], msg, mailhtml.SANITIZER_VERSION)
+    except Exception as e:  # noqa: BLE001  the store is a cache: the mail is still shown
+        log("mail store write failed", err_text(e))
+
+
+def forget_on_disk(box: str, uids) -> None:
+    s = store()
+    if s is not None:
+        with contextlib.suppress(Exception):
+            s.forget(current_account.get(), box, list(uids))
 
 
 async def load_body(bridge: MailBridge, mailbox: str, email_id: str) -> dict:
@@ -1171,12 +1304,7 @@ async def load_body(bridge: MailBridge, mailbox: str, email_id: str) -> dict:
         return bodies[key]
 
     async def run():
-        msg = await bridge.get_message(mailbox, email_id)
-        bodies[key] = msg
-        learn_person(msg)
-        while len(bodies) > BODY_CACHE_MAX:
-            bodies.popitem(last=False)
-        return msg
+        return remember_body(key, await bridge.get_message(mailbox, email_id))
     return await coalesced(("body", bridge.name) + key, run)
 
 
@@ -1387,6 +1515,7 @@ def forget_moved(box: str, ids: list[str]):
         bodies.pop((box, uid), None)
         marked_read.pop((box, uid), None)
         flag_marks.pop((box, uid), None)
+    forget_on_disk(box, gone)
     for store in (unread, flagged):
         entry = store.get(box)
         if entry:
@@ -1446,7 +1575,8 @@ async def prefetch_account():
                 await refresh_index(bg, box)
             except MailError as exc:
                 log("prefetch index failed", box, err_text(exc))
-    # Bodies cost one IMAP login each, so only what a click is likely to open: page 1 of every folder first,
+    # Bodies cost IMAP logins (since v1.2 one per batch of BATCH_SIZE, mailserver.kolmail_get_emails), so only
+    # what a click is likely to open: page 1 of every folder first,
     # then the older mails of those conversations from the folder indexes. The rest of an index (mostly old
     # Sent Items outreach) is fetched by the click itself (thread_bodies); prefetching it doubled the logins
     # after every restart.
@@ -1504,6 +1634,7 @@ async def translate_job(message_id: str, mailbox: str, email_id: str):
         raise MessageGone("邮件编号已变化，可能被移动过")
     text = f"Subject: {msg.get('subject', '')}\n\n{msg.get('body', '')}"
     call_kind("translate")
+    call_effort(TRANSLATE_EFFORT)
     result = await run_claude(TRANSLATE_SYSTEM, text, TRANSLATE_SCHEMA, TRANSLATE_MODEL, timeout=180)
     digest = body_hash(msg.get("body", ""))
     if result.get("stance"):  # how the other side answered our last reply: material for the playbook review
@@ -2408,8 +2539,7 @@ async def announce(meta: dict):
             body_zh = (row.get("body_zh") or "").split("〔以下为引用")[0]  # the translator's "quoted history" note
             line1, line2 = row.get("subject_zh") or subject, gist(body_zh, 120)
         elif row and row["status"] == "skipped":  # already Chinese: show its own opening lines
-            cached = bodies.get(("INBOX", str(meta.get("email_id"))))
-            line2 = gist((cached or {}).get("body") or "", 120)
+            line2 = gist(known_text(("INBOX", str(meta.get("email_id")))), 120)
         shown = await deliver_notice(f"新邮件 · {display_name(meta)}{to_whom()}", line1, line2, "INBOX",
                                      meta.get("email_id"))
     finally:
@@ -3399,6 +3529,53 @@ async def _send_case(case: dict) -> tuple[str, str]:
 
 
 POPO_SYNC = SHEET_TOOL.parent / "popo_sync.py"  # kol-sheet\popo_sync.py, next to kol.py when it is installed
+# How long a popo button may run before it is stopped. popo_sync first waits up to 5 minutes for a sync already
+# running (its lock); then each sheet on the card is read, written and read back, 15 to 50 s a call when POPO is
+# well. On 12-03 a slow POPO took 6.5 minutes for two sheets, and a flat 7 minutes killed a card with three.
+POPO_DECIDE_BASE = 300
+POPO_DECIDE_PER_SHEET = 300
+POPO_PROGRESS_DIR = Path(tempfile.gettempdir())
+
+
+def popo_card(which: str) -> list[dict]:
+    """The proposals a popo button covers, from popo_sync's pending file; [] when it can't be read."""
+    try:
+        pending = json.loads((POPO_SYNC.parent / "popo_sync_pending.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [p for p in pending if isinstance(p, dict) and which in (p.get("id"), p.get("batch"))] \
+        if isinstance(pending, list) else []
+
+
+def popo_decide_seconds(card: list[dict]) -> int:
+    return POPO_DECIDE_BASE + POPO_DECIDE_PER_SHEET * max(1, len({(p.get("doc"), p.get("sheet")) for p in card}))
+
+
+def popo_line(p: dict) -> str:
+    return f"{p.get('kol')} · {p.get('header')}：{p.get('result')}"
+
+
+def popo_stopped_note(seconds: int, card: list[dict], progress: Path, stopped: bool = True) -> str:
+    """What a popo button killed for taking too long had settled (its progress file), and what is still waiting."""
+    try:
+        got = json.loads(progress.read_text(encoding="utf-8"))
+        settled = [p for p in (got.get("done") or []) + (got.get("not_done") or []) if isinstance(p, dict)]
+    except (OSError, ValueError, AttributeError, TypeError):
+        settled = []
+    seen = {p.get("id") for p in settled}
+    left = [p for p in card if p.get("id") not in seen]
+    if not stopped:  # taskkill failed: it may still be writing, and a second tap now would run beside it
+        return (f"POPO 同步超过 {seconds // 60} 分钟没跑完，想停掉它但没停下来，可能还在改表。"
+                "先别再点，到电脑上看一下 popo_sync 和 node 进程。")
+    lines = [f"POPO 同步超过 {seconds // 60} 分钟没跑完，已经停掉。"]
+    if settled:
+        lines += ["停掉前处理完的"] + [popo_line(p) for p in settled]
+    again = "可以稍后再点一次，再点时会先核对表上的值，已经写进去的不会重复写"
+    if left:
+        lines += [f"没处理完的，还在待确认里（{again}）"] + [f"{p.get('kol')} · {p.get('header')}" for p in left]
+    elif not settled:
+        lines.append(f"没处理完的还在待确认里，{again}。")
+    return "\n".join(lines)
 
 
 async def on_popo_button(bot: mobile.Bot, q: dict, parts: list[str], pressed: int | None):
@@ -3411,21 +3588,36 @@ async def on_popo_button(bot: mobile.Bot, q: dict, parts: list[str], pressed: in
         await bot.answer(q["id"], "这台电脑上没有 popo_sync.py")
         return
     await bot.answer(q["id"], "正在改 POPO，约半分钟" if parts[1] == "y" else "好的，不改")
+    card = popo_card(parts[2])
+    seconds = popo_decide_seconds(card)
+    progress = POPO_PROGRESS_DIR / f"kolmail_popo_decide_{secrets.token_hex(4)}.json"
     proc = None
     try:
-        proc = await asyncio.create_subprocess_exec(
-            SHEET_PYTHON, str(POPO_SYNC), "decide", parts[1], parts[2], cwd=str(POPO_SYNC.parent), env=SHEET_ENV,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await asyncio.wait_for(proc.communicate(), 420)
-    except (OSError, asyncio.TimeoutError) as e:
-        if proc is not None and proc.returncode is None:
-            # popo_sync runs node, which runs node: end the whole tree, or it keeps holding popo_sync's lock
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30)
-        why = "超过 7 分钟没跑完，已经停掉" if isinstance(e, asyncio.TimeoutError) else err_text(e)
-        await tell_owner(f"POPO 同步{why}。已经写进去的格子会在下次同步时核对，没写进去的还留在待确认里，"
-                         "可以稍后再点一次。", reply_to=pressed)
-        return
+        try:
+            POPO_PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
+            proc = await asyncio.create_subprocess_exec(
+                SHEET_PYTHON, str(POPO_SYNC), "decide", parts[1], parts[2], "--progress", str(progress),
+                cwd=str(POPO_SYNC.parent), env=SHEET_ENV,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(proc.communicate(), seconds)
+        except (OSError, asyncio.TimeoutError) as e:
+            if proc is not None and proc.returncode is None:
+                # popo_sync runs node, which runs node: end the whole tree, or it keeps holding popo_sync's lock
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=30)
+                with contextlib.suppress(OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), 15)  # gone before its progress file is read and removed
+            if isinstance(e, asyncio.TimeoutError):
+                stopped = proc is None or proc.returncode is not None
+                await tell_owner(popo_stopped_note(seconds, card, progress, stopped), reply_to=pressed)
+            else:
+                await tell_owner(f"POPO 同步没能启动：{err_text(e)}。待确认的都还在，可以稍后再点一次。",
+                                 reply_to=pressed)
+            return
+    finally:
+        for f in (progress, progress.with_suffix(".tmp")):  # .tmp: popo_sync's save_json killed mid-write
+            with contextlib.suppress(OSError):
+                f.unlink(missing_ok=True)
     try:
         res = json.loads((out or b"").decode("utf-8", "replace"))
     except ValueError:
@@ -3435,7 +3627,7 @@ async def on_popo_button(bot: mobile.Bot, q: dict, parts: list[str], pressed: in
     if res.get("status") != "ok":
         await tell_owner(f"POPO 同步：{res.get('error') or res.get('note') or res.get('status')}", reply_to=pressed)
         return
-    lines = [f"{p['kol']} · {p['header']}：{p['result']}" for p in res.get("done", []) + res.get("not_done", [])]
+    lines = [popo_line(p) for p in res.get("done", []) + res.get("not_done", [])]
     await tell_owner("POPO 同步\n" + ("\n".join(lines) or "没有要处理的"), reply_to=pressed)
 
 
@@ -3863,25 +4055,51 @@ async def api_mobile_case(request: Request):
 
 feedback_limit = feedback.Limiter()
 FEEDBACK_KINDS = {"bug": "问题", "idea": "建议", "other": "其他"}
+FEEDBACK_OUTBOX = feedback.Outbox(DATA / "feedback_outbox.json")
+FEEDBACK_RETRY = 600  # seconds between tries to send waiting feedback
+feedback_flushing = asyncio.Lock()
+feedback_why = {"error": ""}  # why the last try left feedback waiting, for the page
 
 
 def feedback_ready() -> bool:
-    return str(CFG["feedback"].get("popo_webhook") or "").startswith("https://")
+    return bool(feedback_address()[0])
 
 
-async def api_selfcheck(request: Request):
-    """The page found its 反馈 button not visible (hidden by a style it did not set, covered by something laid over
-    the page, or out of the window) and says what it saw: the maintainer learns why, nobody has to ask. Sent like
-    any automatic report (autoreport.py: once per machine and cause every 6 hours)."""
-    body = await request.json()
-    kind = str(body.get("kind") or "unknown")[:40]
-    detail = json.dumps(body, ensure_ascii=False)[:1500]
-    log("page self-check", detail)
-    autoreport.report("页面自检", f"反馈按钮看不见（{kind}）", detail, with_log=False)  # no KOL addresses from the log
-    return JSONResponse({"ok": True})
+async def flush_feedback() -> int:
+    """Send the waiting feedback, oldest first; returns how many went out. Without an address nothing is tried."""
+    url = feedback_address()[0]
+    if DEV:  # a dev copy never sends anything: what is written there stays in its outbox
+        feedback_why["error"] = "测试副本不往外发"
+        return 0
+    if not url:
+        feedback_why["error"] = "反馈地址还没配置"
+        return 0
+    body_key = CFG["feedback"].get("body_key") or "message"
+    async with feedback_flushing:
+        try:
+            sent, feedback_why["error"] = await FEEDBACK_OUTBOX.flush(lambda text: feedback.send(url, text, body_key))
+        except OSError as e:  # sent maybe, but not crossed off: it may go once more
+            feedback_why["error"] = f"本机的反馈记录写不进去：{err_text(e)}"
+            return 0
+    if sent:
+        log("feedback sent", sent)
+    return sent
+
+
+async def feedback_loop():
+    """Waiting feedback goes out by itself: a network back, an address that came with an update."""
+    while True:
+        await asyncio.sleep(FEEDBACK_RETRY)
+        try:
+            if FEEDBACK_OUTBOX.pending():
+                await flush_feedback()
+        except Exception as e:  # noqa: BLE001  never stop the loop
+            log("feedback retry failed:", err_text(e))
 
 
 async def api_feedback(request: Request):
+    """Every piece of feedback is first kept in the outbox, then sent at once when there is an address: what cannot
+    go out now (no address, no network, POPO refusing) waits and goes out later. The page is told which."""
     body = await request.json()
     text = strip_hidden(str(body.get("text") or "")).strip()
     kind = FEEDBACK_KINDS.get(body.get("kind"), "其他")
@@ -3890,16 +4108,42 @@ async def api_feedback(request: Request):
     if len(text) > feedback.MAX_CHARS:
         return bad(f"太长了，最多 {feedback.MAX_CHARS} 字")
     if not feedback_limit.allowed():
-        return bad("一小时内最多发 5 条，稍后再发")
-    cfg = CFG["feedback"]
+        return bad(f"一小时内最多发 {feedback.PER_HOUR} 条，稍后再发")
     try:
-        await feedback.send(cfg.get("popo_webhook") or "", feedback.message(text, config.version(), kind),
-                            cfg.get("body_key") or "message")
-    except feedback.FeedbackError as e:
-        return bad(str(e), 502)
+        FEEDBACK_OUTBOX.add(feedback.message(text, config.version(), kind))
+    except OSError as e:
+        return bad(f"反馈没存上：{err_text(e)}", 500)
     feedback_limit.record()
-    log("feedback sent", kind, len(text))
-    return JSONResponse({"ok": True})
+    log("feedback written", kind, len(text))
+    await flush_feedback()
+    waiting = FEEDBACK_OUTBOX.pending()
+    if not waiting:
+        return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, "queued": True, "waiting": waiting,
+                         "note": f"暂时发不出去（{feedback_why['error'] or '原因不明'}）。"
+                                 f"已存在本机，会自动补发，不用重写。"})
+
+
+async def api_feedback_address(request: Request):
+    """The 设置 page's box for the robot address: shows where the address in use comes from (never the address
+    itself, only its last characters) and saves one into settings.json; an empty one falls back to the release's."""
+    if request.method == "POST":
+        body = await request.json()
+        url = str(body.get("url") or "").strip()
+        if url and not feedback.valid(url):
+            return bad("反馈地址要是完整的 https:// 链接")
+        try:
+            config.update(["feedback", "popo_webhook"], url)
+        except OSError as e:
+            return bad(f"反馈地址没保存上：{err_text(e)}", 500)
+        CFG["feedback"]["popo_webhook"] = url
+        apply_feedback_address()
+        log("feedback address", "set" if url else "cleared")
+        if FEEDBACK_OUTBOX.pending():
+            await flush_feedback()
+    url, source = feedback_address()
+    return JSONResponse({"source": source, "tail": url[-6:] if url else "", "waiting": FEEDBACK_OUTBOX.pending(),
+                         "error": feedback_why["error"] if FEEDBACK_OUTBOX.pending() else ""})
 
 
 # ---------------------------------------------------------------- automatic error reports (autoreport.py)
@@ -4079,6 +4323,22 @@ SOP_SNAPSHOTS = DATA / "sop_snapshots"
 CHANGELOG = BASE / "CHANGELOG.md"
 compliance.OVERRIDES_FILE = RULES_OVERRIDES
 llm.USAGE_LOG = DATA / "llm_usage.jsonl"
+STORE: mailstore.Store | None = None  # opened on first use (mailstore.py); None while KOL_MAILSTORE=0
+
+
+def store() -> mailstore.Store | None:
+    """The local mail store, or None when it is off or cannot be opened (then everything works as before)."""
+    global STORE
+    if not MAILSTORE:
+        return None
+    if STORE is None:
+        try:
+            STORE = mailstore.Store(DATA / "mailstore.sqlite3")
+        except Exception as e:  # noqa: BLE001  a cache: without it mail is read from the server as before
+            log("mail store unavailable", err_text(e))
+            return None
+    return STORE
+timing.LOG = DATA / "timing.jsonl"
 if not SETUP_DONE and not LEARN.get("seen_version"):  # a first install: nothing "new" to announce later
     LEARN.put("seen_version", config.version())
 LEARN_IDLE = 15 * 60          # seconds without a draft request before a review may run
@@ -5841,6 +6101,13 @@ def forget_account(name: str):
     for per in (lists, folder_info, bodies, inflight, marked_read, unread, unread_tried, folder_index, known_index,
                 index_resynced, flagged, flag_tried, flag_marks, box_gen):
         per.forget(name)
+    s = store()
+    if s is not None:  # its mail texts and summaries leave this computer's store with it
+        with contextlib.suppress(Exception):
+            s.forget_account(name)
+    for key in [k for k in summary_due if k[0] == name]:
+        summary_due.pop(key, None)
+    backfill_summed.discard(name)
     notify_seen.pop(name, None)
     for kept in (scan_looked, scan_marks, scan_errors, junk_looked, valve_tries, valve_verdicts, valve_pending):
         kept.pop(name, None)  # signed in again, its first scan is a full one
@@ -6855,7 +7122,7 @@ REPLY_PREFIX = re.compile(
     r"^\s*(?:(?:\[[^\]]{1,30}\]\s*)|(?:(?:re|res|risp|fw|fwd|aw|wg|rv|r|i|sv|vs|tr|antw|odp|ynt|réf|enc|"
     r"回复|答复|回覆|轉寄|转发)\s*(?:\[\d+\]|\(\d+\))?\s*[:：]\s*))+",
     re.IGNORECASE)
-# A conversation lists every one of its mails. Bodies cost one IMAP login each, so only the latest THREAD_EAGER come
+# A conversation lists every one of its mails. Bodies cost IMAP logins (one per batch since v1.2), so only the latest THREAD_EAGER come
 # with the conversation; the earlier ones come as stubs (who, when, a preview from what is cached) and the page
 # folds them away and asks for one (/api/thread/message) when it is opened. Before 0.10 a conversation showed its
 # latest 20 mails and silently left the rest out.
@@ -6863,6 +7130,7 @@ THREAD_EAGER = 20
 THREAD_LIMIT = 500       # mails of one conversation listed at most; the page says so when there are more
 INDEX_SIZE = 100         # messages per metadata page (the server's maximum); each refresh reads the newest page only
 INDEX_FRESH = 900        # seconds an index may be used before a click refreshes it live (bg refreshes it every scan)
+STALE_INDEX_OK = os.environ.get("KOL_BATCH_READ", "1") != "0"  # v1.2: an old index is used while it is refreshed
 INDEX_PARALLEL = 2       # live index fetches at once; five parallel IMAP logins made the provider fail some of them
 INDEX_RESYNC_GAP = 600   # seconds between two full re-reads of one folder
 INDEX_MAX_PAGES = 200
@@ -7116,11 +7384,15 @@ def saved_index(box: str) -> list[dict]:
     return known_index[box]
 
 
-def store_index(box: str, emails: list[dict]):
-    """The whole folder becomes the index; written to disk only when its messages changed."""
+def store_index(box: str, emails: list[dict], complete: bool = False):
+    """The whole folder becomes the index; written to disk only when its messages changed. complete: it is the
+    whole folder as the server has it now, so the stored mails it no longer lists left the folder (mailstore)."""
     old = [str(e.get("email_id")) for e in saved_index(box)]
     known_index[box] = emails
     folder_index[box] = (time.time(), emails)
+    if complete and (s := store()) is not None:
+        with contextlib.suppress(Exception):
+            s.prune(current_account.get(), box, {str(e.get("email_id")) for e in emails})
     if [str(e.get("email_id")) for e in emails] == old:
         return
     path = index_path(box)
@@ -7159,7 +7431,7 @@ async def refresh_index(bridge: MailBridge, box: str, limit: asyncio.Semaphore |
             folder_index[box] = (time.time(), newest)
             return newest
         merged = newest if isinstance(total, int) and len(newest) >= total else merge_index(newest, saved_index(box))
-        store_index(box, merged)
+        store_index(box, merged, complete=isinstance(total, int) and len(merged) == total)
         # A folder bigger than INDEX_MAX_PAGES pages can never be read in full: it is not tried every few minutes.
         if isinstance(total, int) and len(merged) != total and total <= INDEX_MAX_PAGES * INDEX_SIZE:
             spawn(resync_index(box), f"re-read index {box}")
@@ -7192,7 +7464,7 @@ async def resync_index(box: str):
         # Mails that arrived while the pages were read (a refresh already has them) stay in: newer than anything
         # known when the read began. The newest mail moved out of the folder meanwhile is not newer, so it goes.
         arrived = [e for e in saved_index(box) if uid_of(e) > before and str(e.get("email_id")) not in seen]
-        store_index(box, arrived + emails)
+        store_index(box, arrived + emails, complete=len(emails) >= total)
         log("index re-read", box, f"{len(emails)} of {total}")
     await coalesced(("index resync", box), run)
 
@@ -7201,6 +7473,18 @@ def fresh_indexes() -> dict[str, list[dict]]:
     now = time.time()
     return {box: entry[1] for box in index_boxes()
             if (entry := folder_index.get(box)) and now - entry[0] < INDEX_FRESH}
+
+
+def usable_indexes() -> tuple[dict[str, list[dict]], list[str]]:
+    """(the indexes a click may use now, the ones among them past INDEX_FRESH). v1.2: an index that is only old is
+    used as it is while it is refreshed in the background (the page asks again a moment later and shows what
+    changed); one that was dropped (sent_changed after a send, forget_moved) is missing and is read live, so a reply
+    just sent always shows. KOL_BATCH_READ=0 keeps the v1.1.2 rule: an old index is read again before it is used."""
+    if not STALE_INDEX_OK:
+        return fresh_indexes(), []
+    now = time.time()
+    present = {box: entry for box in index_boxes() if (entry := folder_index.get(box))}
+    return {box: e[1] for box, e in present.items()}, [box for box, e in present.items() if now - e[0] >= INDEX_FRESH]
 
 
 async def fetch_indexes(boxes: list[str]) -> list:
@@ -7289,7 +7573,9 @@ async def conversation_members(anchor: str, subject: str,
 async def indexed_entries() -> list[tuple[str, dict]]:
     """Every message of the indexed folders (KOL folders and Sent Items), from the warm indexes; only a missing or
     very old index is fetched live."""
-    indexes = fresh_indexes()
+    indexes, old = usable_indexes()
+    if old:
+        spawn(coalesced(("warm indexes",) + tuple(old), lambda: warm_indexes(old)), "refresh old indexes")
     for attempt in range(2):  # one retry: a folder that fails once (busy server, dropped login) usually works next
         stale = [box for box in index_boxes() if box not in indexes]
         if not stale:
@@ -7306,6 +7592,381 @@ async def indexed_entries() -> list[tuple[str, dict]]:
     return [(box, e) for box in index_boxes() for e in indexes.get(box, [])]
 
 
+# ---------------------------------------------------------------- the store's backfill (v1.2)
+# The mails of the conversation folders that are not in the store yet are read in the background, a batch at a time,
+# on the search session under one of the index slots: never on the session of the new-mail scan. It waits while
+# the owner works (a click in the last BACKFILL_IDLE seconds), pauses between batches, and backs off after an error.
+# Order: the people who wrote back (both sides of their conversations), the rest of the KOL folders, then Sent.
+
+BACKFILL_BATCH = 15
+BACKFILL_PAUSE = 20      # seconds between two batches
+BACKFILL_IDLE = 90       # seconds after the owner's last click before a batch may start
+BACKFILL_REST = 600      # seconds to wait when everything is in, or after an error
+# What the owner does by hand. The page's own polls (the list's revalidate every minute, the chat list every ten
+# seconds, status, translations) never count: with them the backfill would never run while the page is open.
+OWNER_PATHS = {"/api/thread", "/api/thread/message", "/api/search", "/api/send", "/api/message", "/api/move",
+               "/api/attachment", "/api/attachment/save", "/api/chat/conv", "/api/chat/draft", "/api/chat/quick",
+               "/api/chat/send", "/api/compose/draft", "/api/compose/send", "/api/forward/send",
+               "/api/forward/translate"}
+OWNER_PREFIXES = ("/api/reply/",)
+owner_active_at = 0.0
+backfill_failed: dict[tuple[str, str], float] = {}  # (folder, uid) -> when a read failed: tried again a day later
+
+
+def note_owner(path: str) -> None:
+    """The owner did something in the page (polls of the page itself do not count): the backfill waits."""
+    global owner_active_at
+    if path in OWNER_PATHS or path.startswith(OWNER_PREFIXES):
+        owner_active_at = time.monotonic()
+
+
+def backfill_plan(entries: list[tuple[str, dict]], stored: set[tuple[str, str]]) -> list[tuple[str, str]]:
+    """(folder, uid) of the indexed mails not in the store yet, in the order they are read."""
+    me, sent = self_address(), sent_box()
+    wrote_back = {sender_address(e.get("sender") or "") for box, e in entries if box != sent} - {me, ""}
+    now = time.time()
+
+    def when(e):
+        d = parse_date(shown_date(e))
+        return d.timestamp() if d else 0
+
+    def group(box, e):
+        people = {sender_address(e.get("sender") or "")} | {sender_address(r) for r in e.get("recipients") or []}
+        if people & wrote_back:
+            return 0
+        return 1 if box != sent else 2
+    todo = [(group(box, e), -when(e), box, str(e.get("email_id"))) for box, e in entries
+            if (box, str(e.get("email_id"))) not in stored and not is_bounce(e)
+            and now - backfill_failed.get((box, str(e.get("email_id"))), 0) > 86400]
+    return [(box, uid) for *_, box, uid in sorted(todo)]
+
+
+def backfill_progress(stored: set) -> dict | None:
+    """How many mails of the conversation folders have their text on this computer (the search says so); stored:
+    the store's keys for this mailbox (search_stored)."""
+    entries = [(box, str(e.get("email_id"))) for box in index_boxes()
+               for e in (folder_index.get(box) or (0, []))[1]]
+    if not entries:
+        return None
+    return {"stored": sum(1 for k in entries if k in stored), "total": len(entries)}
+
+
+class BackfillStalled(Exception):
+    """A batch read nothing: the server is busy or refusing. The loop backs off instead of marking every mail."""
+
+
+async def backfill_step() -> bool:
+    """One batch; False when there is nothing to read (or no store). Only the batch read (one login for the lot):
+    what it could not read waits for a later pass, so a batch never holds an index slot for single reads."""
+    s = store()
+    if s is None or LOGGED_OUT:
+        return False
+    for name in await asyncio.to_thread(s.accounts):  # every mailbox keeps only its newest whole mails
+        await asyncio.to_thread(s.trim, name)
+    with on_account(ACCOUNT):  # the primary mailbox: another one keeps only its newest page in the index
+        entries = [(box, e) for box in index_boxes() for e in (folder_index.get(box) or (0, []))[1]]
+        stored = await asyncio.to_thread(s.keys, ACCOUNT)
+        todo = backfill_plan(entries, stored)
+        if not todo:
+            if ACCOUNT not in backfill_summed and summary_on():  # everything read: everyone's first summary,
+                backfill_summed.add(ACCOUNT)                     # the most recently active first
+                people = {}
+                for box, e in entries:
+                    who = summary_person(e)
+                    when = parse_date(shown_date(e))
+                    people[who] = max(people.get(who, 0), when.timestamp() if when else 0)
+                for rank, who in enumerate(sorted(people, key=people.get, reverse=True)):
+                    queue_summary(who, delay=SUMMARY_WAIT + rank)
+            return False
+        box = todo[0][0]
+        uids = [uid for b, uid in todo if b == box][:BACKFILL_BATCH]
+        if not (BATCH_READ and not MailBridge.batch_missing):
+            uids = uids[:3]  # one login each: a few at a time
+            async with index_slots:
+                got = await load_bodies(finder, box, uids)
+            gone = set()
+        else:
+            async with index_slots:
+                got, _, gone = await finder.get_messages(box, uids)
+            for uid, msg in got.items():
+                if cached_body((box, uid)) is None:
+                    remember_body((box, uid), msg, summary=False)
+        if not got and len(gone) < len(uids):
+            raise BackfillStalled(f"{box}: nothing read in a batch of {len(uids)}")
+        for uid in uids:
+            if uid not in got:  # gone or failed while others were read: tried again a day later
+                backfill_failed[(box, uid)] = time.time()
+        return True
+
+
+async def backfill_loop():
+    await asyncio.sleep(120)  # the start's own reads first
+    while True:
+        if time.monotonic() - owner_active_at < BACKFILL_IDLE:
+            await asyncio.sleep(15)
+            continue
+        try:
+            more = await backfill_step()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001  the server refused or timed out: back off, try again later
+            log("backfill paused", err_text(e))
+            more = False
+        await asyncio.sleep(BACKFILL_PAUSE if more else BACKFILL_REST)
+
+
+# ---------------------------------------------------------------- conversation summaries (v1.2)
+# One summary per person (their address) of every mail both ways, made in the background by the summary role (Sonnet
+# 5.5 at medium effort on Claude; the translate model on CodeMaker) from the texts in the mail store. A person is
+# queued when a mail with them is read or sent, waits SUMMARY_WAIT so a run of mails is summed up once, and the
+# queue runs one at a time, giving way while the owner's own AI calls run. Only people who wrote back are summed up.
+# Off with KOL_SUMMARY=0; it needs the mail store.
+
+SUMMARY_ON = os.environ.get("KOL_SUMMARY", "1") != "0"
+SUMMARY_ROLE = "summary"
+SUMMARY_EFFORT = "medium"       # the owner's choice of 2026-12-05
+SUMMARY_WAIT = 45               # seconds a person waits in the queue after a mail, so a run of mails is one summary
+SUMMARY_PAUSE = 600             # seconds the queue waits when the AI is unavailable (logged out, out of quota)
+SUMMARY_COOL = 600              # seconds a person whose summary failed is not tried again
+summary_due: dict[tuple[str, str], float] = {}   # (account, person) -> when it may run
+summary_running: set[tuple[str, str]] = set()
+summary_failed_at: dict[tuple[str, str], float] = {}
+backfill_summed: set[str] = set()  # accounts whose people were queued once the backfill had read everything
+
+
+def summary_on() -> bool:
+    return SUMMARY_ON and store() is not None
+
+
+def queue_summary(person: str, delay: float = SUMMARY_WAIT, front: bool = False) -> None:
+    """Sum this person up soon (front: now, before the others). Another mail before it runs pushes it back, so a run
+    of mails is summed up once; a person whose summary just failed waits SUMMARY_COOL."""
+    if not person or not summary_on():
+        return
+    key = (current_account.get(), person.lower())
+    if time.time() - summary_failed_at.get(key, 0) < SUMMARY_COOL:
+        return
+    if front or summary_due.get(key) == 0.0:
+        summary_due[key] = 0.0
+    else:
+        summary_due[key] = time.time() + delay
+
+
+def summary_person(msg: dict) -> str:
+    """The other side of a mail by its own headers (who sent it, or the first one we wrote to): what a summary is
+    keyed by, so a mail and the conversation it belongs to always name the same person."""
+    me = self_address()
+    sender = sender_address(msg.get("sender") or "")
+    if sender and sender != me:
+        return sender
+    return next((a for a in (sender_address(r) for r in msg.get("recipients") or []) if a and a != me), "")
+
+
+def index_snapshot() -> list[tuple[str, list[dict]]]:
+    """The folder index's mail lists as they are now, copied on the loop: what a worker thread may read."""
+    return [(box, list((folder_index.get(box) or (0, []))[1])) for box in index_boxes()]
+
+
+def person_entries(person: str, snapshot: list[tuple[str, list[dict]]] | None = None) -> list[tuple[str, dict]]:
+    """The indexed mails exchanged with this address (either side), bounces left out. Off the loop only with a
+    snapshot (index_snapshot) taken on it."""
+    out = []
+    for box, listed in (snapshot if snapshot is not None else index_snapshot()):
+        for e in listed:
+            people = {sender_address(e.get("sender") or "")} | {sender_address(r) for r in e.get("recipients") or []}
+            if person in people and not is_bounce(e) and e.get("message_id"):
+                out.append((box, e))
+    return out
+
+
+def summary_inputs(entries: list[tuple[str, dict]]) -> list[dict]:
+    """On the loop: what the summary takes from the page's own caches, which only the loop may touch (the
+    translation cache's one sqlite connection, the body cache): each mail once, its shown date, and its text when
+    the body cache has it (None: summary_read looks in the store). A mail in several folders is one item with
+    every place it is in, the first one with a text wins (as before: a copy without text does not hide another)."""
+    places: dict[str, list[tuple[str, dict]]] = {}
+    for box, e in entries:
+        places.setdefault(e["message_id"], []).append((box, e))
+    ids, received_at = list(places), {}
+    for i in range(0, len(ids), 500):  # an older SQLite takes at most 999 values in one query
+        received_at.update(cache.received_many(current_account.get(), ids[i:i + 500]))
+    out = []
+    for mid, found in places.items():
+        copies = []
+        for box, e in found:
+            key = (box, str(e.get("email_id")))
+            msg = bodies.get(key)
+            copies.append({"key": key, "entry": e, "text": (msg.get("body") or "") if msg is not None else None,
+                           "shown": received.shown(e.get("date"), received_at.get(mid))})
+        out.append({"mid": mid, "copies": copies})
+    return out
+
+
+def summary_read(inputs: list[dict], account: str, me: str) -> list[dict]:
+    """Safe off the loop (it reads only the store, which has its own lock): the mails whose text is on this
+    computer, oldest first: {mid, date, ours, text, subject}."""
+    s, out = store(), []
+    for item in inputs:
+        for copy in item["copies"]:
+            text = copy["text"]
+            if text is None and s is not None:
+                try:
+                    text = (s.text(account, *copy["key"]) or {}).get("body") or ""
+                except Exception:  # noqa: BLE001  the store is a cache
+                    text = ""
+            if text:
+                break
+        if not text:
+            continue
+        e, when = copy["entry"], parse_date(copy["shown"])
+        # in UTC, so dates of different offsets compare as times (can_extend, the order)
+        stamp = when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if when else ""
+        out.append({"mid": item["mid"], "date": stamp, "subject": norm_subject(e.get("subject")),
+                    "ours": sender_address(e.get("sender") or "") == me, "text": own_words(text)})
+    return sorted(out, key=lambda m: m["date"])
+
+
+def summary_mails(person: str) -> list[dict]:
+    """The mails with this person whose text is on this computer, oldest first, all read on the loop."""
+    return summary_read(summary_inputs(person_entries(person)), current_account.get(), self_address())
+
+
+async def summary_gather(person: str) -> tuple[list[tuple[str, dict]], list[dict]]:
+    """(the indexed mails with this person, those whose text is here): the slow parts (finding the person in the
+    whole index, reading the store, cutting quotes) off the loop, the caches only on it."""
+    store()  # opened here on the loop if it is the first use, never by two worker threads at once
+    entries = await asyncio.to_thread(person_entries, person, index_snapshot())
+    inputs = summary_inputs(entries)
+    return entries, await asyncio.to_thread(summary_read, inputs, current_account.get(), self_address())
+
+
+def wrote_back(mails: list[dict]) -> bool:
+    """An exchange the other side answered: mails both ways. A newsletter (theirs only) or an outreach nobody
+    answered (ours only) has nothing to sum up."""
+    return any(m["ours"] for m in mails) and any(not m["ours"] for m in mails)
+
+
+async def summarize(batch: list[dict], previous: dict | None) -> dict:
+    boundary = secrets.token_hex(8)
+    parts = [section(boundary, "MAILS", convsummary.mails_text(batch))]
+    if previous:
+        parts.append(section(boundary, "PREVIOUS_SUMMARY", json.dumps(previous, ensure_ascii=False)))
+    call_kind("summary")
+    call_effort(SUMMARY_EFFORT)
+    result = await run_claude(convsummary.SYSTEM.format(owner=OWNER, company=COMPANY), user_message(boundary, parts),
+                              convsummary.SCHEMA, SUMMARY_ROLE, timeout=240)
+    return convsummary.clean(result)
+
+
+async def make_summary(person: str) -> bool:
+    """Bring this person's summary up to date; False when there is nothing to sum up (nobody wrote back)."""
+    s = store()
+    _, mails = await summary_gather(person)
+    if s is None or not wrote_back(mails):
+        return False
+    account = current_account.get()
+    prev = await asyncio.to_thread(s.summary, account, person)
+    covered = prev["covers"] if prev and prev.get("data") else []
+    present = {m["mid"]: m["date"] for m in mails}
+    new = [m for m in mails if m["mid"] not in covered]
+    if covered and convsummary.can_extend(covered, present, [m["mid"] for m in new]):
+        if not new:
+            return True
+        todo, data = new, prev["data"]
+    else:
+        todo, data = mails, None  # made again in full: something it covered has gone, or an earlier mail came in
+    for start in range(0, len(todo), convsummary.BATCH_MAILS):
+        data = await summarize(todo[start:start + convsummary.BATCH_MAILS], data)
+    await asyncio.to_thread(s.put_summary, account, person, data, [m["mid"] for m in mails], AI.models[SUMMARY_ROLE])
+    return True
+
+
+async def summary_loop():
+    await asyncio.sleep(30)
+    while True:
+        await asyncio.sleep(5)
+        if not summary_on() or not summary_due:
+            continue
+        if feed.busy["thinking"] or state.get("translating"):
+            continue  # the owner's drafts and the translations first
+        now = time.time()
+        key = min((k for k, due in summary_due.items() if due <= now and k not in summary_running),
+                  key=lambda k: summary_due[k], default=None)
+        if key is None:
+            continue
+        summary_due.pop(key, None)
+        summary_running.add(key)
+        try:
+            with on_account(key[0]):
+                await make_summary(key[1])
+        except ClaudeUnavailable as e:
+            log("summaries paused", err_text(e))
+            summary_due[key] = time.time()  # kept: it runs when the AI is back
+            await asyncio.sleep(SUMMARY_PAUSE)
+        except ClaudeError as e:  # its text may quote a model's answer: only the kind of error is logged
+            log("summary failed", type(e).__name__)
+            summary_failed_at[key] = time.time()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001  one person's summary never stops the others
+            log("summary failed", type(e).__name__)
+            summary_failed_at[key] = time.time()
+        finally:
+            summary_running.discard(key)
+
+
+def stored_summary(account: str, person: str) -> dict | None:
+    try:
+        return store().summary(account, person)
+    except Exception:  # noqa: BLE001  the store is a cache
+        return None
+
+
+async def summary_view(person: str) -> dict | None:
+    """What the conversation view shows of this person's summary (None: summaries off, or an exchange nobody
+    answered). A missing or behind one is queued at the front: the page asks again (/api/summary) until it is there."""
+    if not person or not summary_on():
+        return None
+    person = person.lower()
+    entries, mails = await summary_gather(person)
+    got = await asyncio.to_thread(stored_summary, current_account.get(), person)
+    both = any(sender_address(e.get("sender") or "") == person for _, e in entries) and \
+        any(sender_address(e.get("sender") or "") != person for _, e in entries)
+    if not both:
+        return None  # no exchange both ways: nothing to sum up
+    mids = list(dict.fromkeys(e["message_id"] for _, e in entries))
+    subjects = len({norm_subject(e.get("subject")) for _, e in entries})
+    readable = {m["mid"] for m in mails}  # what a summary can take in now (text on this computer)
+    covered = set(got["covers"]) if got and got.get("data") else set()
+    behind = len(readable - covered)  # a mail whose text is not in yet is counted when the backfill brings it
+    if not got or not got.get("data") or behind:
+        queue_summary(person, front=True)
+    view = {"person": person, "mails": len(mids), "subjects": subjects, "behind": behind, "readable": len(readable),
+            "running": (current_account.get(), person) in summary_running}
+    if got and got.get("data"):
+        view.update(data=got["data"], updated_at=got["updated_at"])
+    return view
+
+
+async def api_summary(request: Request):
+    person = (request.query_params.get("person") or "").strip().lower()
+    if not ADDRESS.fullmatch(person):
+        return bad("地址不对")
+    return JSONResponse({"summary": await summary_view(person)})
+
+
+async def api_summary_redo(request: Request):
+    body = await request.json()
+    person = str(body.get("person") or "").strip().lower()
+    if not ADDRESS.fullmatch(person) or not summary_on():
+        return bad("地址不对，或者总结没开")
+    with contextlib.suppress(Exception):
+        store().forget_summary(current_account.get(), person)
+    summary_failed_at.pop((current_account.get(), person), None)  # asked by hand: tried again now
+    queue_summary(person, front=True)
+    return JSONResponse({"summary": await summary_view(person)})
+
+
 def sent_changed():
     """Something was just sent: drop the Sent Items index so the conversation shows it, and rebuild it quietly."""
     if not sent_box():
@@ -7315,12 +7976,47 @@ def sent_changed():
     spawn(refresh_index(bg, sent_box()), "refresh Sent Items index")
 
 
+def remember_body(key: tuple[str, str], msg: dict, summary: bool = True) -> dict:
+    """A body just read, kept in the body cache (the newest last; the oldest go past BODY_CACHE_MAX) and in the
+    mail store on disk."""
+    bodies[key] = msg
+    bodies.move_to_end(key)
+    learn_person(msg)
+    while len(bodies) > BODY_CACHE_MAX:
+        bodies.popitem(last=False)
+    keep_on_disk(key, msg)
+    if summary and SUMMARY_ON and MAILSTORE:
+        queue_summary(summary_person(msg))
+    return msg
+
+
+async def read_many(bridge: MailBridge, box: str, ids: list[str]) -> set[str]:
+    """The uncached ones of these UIDs with one login per BATCH_SIZE (MailBridge.get_messages), into the body
+    cache; returns the UIDs that are gone. What the batch could not read is left to the single reads after it."""
+    missing = [i for i in dict.fromkeys(str(i) for i in ids) if cached_body((box, i)) is None]
+    if len(missing) < 2:
+        return set()
+    got, _, gone = await bridge.get_messages(box, missing)
+    for uid, msg in got.items():
+        if cached_body((box, uid)) is None:  # a single read that finished meanwhile is as new: it stays
+            remember_body((box, uid), msg)
+    return gone
+
+
 async def load_bodies(bridge: MailBridge, box: str, ids: list[str]) -> dict[str, dict]:
-    """Bodies for several UIDs of one folder, one per call (cached ones are not fetched again). The server logs in
-    once per message even inside a multi-message get_emails_content, so batches save no logins; single calls let
-    the scan, translations and read marks on the same session go in between. A failing one is logged and skipped."""
+    """Bodies for several UIDs of one folder (cached ones are not fetched again): first those that can come with one
+    login (read_many), then one per call. A failing one is logged and skipped."""
     out, errors = {}, []
+    try:
+        gone = await read_many(bridge, box, ids)
+    except NotReady:
+        raise
+    except MailError as e:
+        log("batch read failed", box, err_text(e))
+        gone = set()
     for i in dict.fromkeys(str(i) for i in ids):
+        if i in gone:
+            continue
         cached = cached_body((box, i))
         if cached is not None:  # checked per message: a click may have fetched it meanwhile
             out[i] = cached
@@ -7334,20 +8030,15 @@ async def load_bodies(bridge: MailBridge, box: str, ids: list[str]) -> dict[str,
         except MailError as e:
             errors.append(err_text(e))
             continue
-        bodies[(box, str(m["email_id"]))] = m
-        learn_person(m)
-        out[str(m["email_id"])] = m
-        while len(bodies) > BODY_CACHE_MAX:
-            bodies.popitem(last=False)
+        out[str(m["email_id"])] = remember_body((box, str(m["email_id"])), m)
     if errors:
         log("bodies partly failed", box, f"{len(errors)} message(s):", errors[0])
     return out
 
 
 async def load_body_slot(box: str, email_id: str) -> dict:
-    """One body for a conversation a click is waiting for, on the search session under index_slots. The server logs
-    in once per message even inside a multi-message get_emails_content, so single calls side by side are what
-    saves time, not batches."""
+    """One body for a conversation a click is waiting for, on the search session under index_slots. Since v1.2 the
+    conversation's bodies first come several at a time with one login (batch_slot); this reads what that left."""
     key = (box, str(email_id))
     if cached_body(key) is not None:
         bodies.move_to_end(key)
@@ -7358,17 +8049,40 @@ async def load_body_slot(box: str, email_id: str) -> dict:
             if cached_body(key) is not None:  # the bg prefetch got there while this waited for a slot
                 return bodies[key]
             msg = await finder.get_message(box, str(email_id))
-        bodies[key] = msg
-        learn_person(msg)
-        while len(bodies) > BODY_CACHE_MAX:
-            bodies.popitem(last=False)
-        return msg
+        return remember_body(key, msg)
     return await coalesced(("body", finder.name) + key, run)
 
 
+async def batch_slot(box: str, ids: list[str]) -> set[str]:
+    """read_many on the search session, under index_slots like the single reads of a click; the gone UIDs. Two
+    clicks on one conversation share one batch (coalesced, as single reads are)."""
+    if not BATCH_READ:
+        return set()
+
+    async def run():
+        async with index_slots:
+            try:
+                return await read_many(finder, box, ids)
+            except NotReady:
+                raise
+            except MailError as e:  # the single reads after it still try each one
+                log("batch read failed", box, err_text(e))
+                return set()
+    return await coalesced(("batch", finder.name, box) + tuple(sorted(ids)), run)
+
+
 async def thread_bodies(members: list[tuple[str, dict]]) -> dict[tuple[str, str], dict]:
-    """Bodies of the members that lack one, fetched side by side; a failing one is logged and left out."""
+    """Bodies of the members that lack one: first per folder with one login for several (batch_slot), then the rest
+    fetched side by side; a failing one is logged and left out."""
     wanted = list(dict.fromkeys((box, str(meta["email_id"])) for box, meta in members if "body" not in meta))
+    by_box: dict[str, list[str]] = {}
+    for box, uid in wanted:
+        if cached_body((box, uid)) is None:
+            by_box.setdefault(box, []).append(uid)
+    gone = set()
+    for box, found in zip(by_box, await asyncio.gather(*(batch_slot(box, uids) for box, uids in by_box.items()))):
+        gone |= {(box, uid) for uid in found}
+    wanted = [key for key in wanted if key not in gone]  # moved or deleted: left out, as a failed read was before
     results = await asyncio.gather(*(load_body_slot(box, uid) for box, uid in wanted), return_exceptions=True)
     out = {}
     for key, result in zip(wanted, results):
@@ -7573,7 +8287,8 @@ async def api_thread(request: Request):
     await folders_known()
     threaded = mailbox in index_boxes()
     if quick and threaded:
-        stale = [box for box in index_boxes() if box not in fresh_indexes()]
+        usable, old = usable_indexes()
+        stale = [box for box in index_boxes() if box not in usable] + old
         if stale:
             spawn(warm_indexes(stale), "warm thread indexes")
         # The folder index usually has this mail's sender and subject already: then the rest of the conversation
@@ -7589,7 +8304,7 @@ async def api_thread(request: Request):
     candidates: list[tuple[str, dict]] = []
     partial = False
     linked = bool(who) and threaded
-    if linked and quick and len(fresh_indexes()) < len(index_boxes()):
+    if linked and quick and len(usable_indexes()[0]) < len(index_boxes()):
         partial = True
     elif linked:
         try:
@@ -7603,7 +8318,7 @@ async def api_thread(request: Request):
     others = others[-(THREAD_LIMIT - 1):]
     members = sorted(others + [(mailbox, msg)], key=thread_when)  # the opened message is always kept
     eager = eager_members(members, mailbox, email_id)
-    if quick and any("body" not in meta and (box, str(meta["email_id"])) not in bodies for box, meta in eager):
+    if quick and any("body" not in meta and cached_body((box, str(meta["email_id"]))) is None for box, meta in eager):
         # The indexes are there but some bodies are not (the bg prefetch hasn't reached them yet): the same
         # answer as above, the opened mail now and the rest on the second request.
         partial, members = True, [(mailbox, msg)]
@@ -7625,7 +8340,7 @@ async def api_thread(request: Request):
         else:
             # An earlier mail comes whole only when that costs nothing: its body cached and its translation made.
             # Otherwise it is a stub, and neither a login nor an AI call is spent on a mail nobody may open.
-            full = bodies.get(key)
+            full = cached_body(key)
             if full is None or not (sender_address(full.get("sender")) == self_address() or translated(full)):
                 out.append(thread_stub(box, meta))
                 continue
@@ -7653,13 +8368,17 @@ async def api_thread(request: Request):
     texts = [m["body"] for m in out if not m["own"] and not is_skippable(m) and m["body"]]
     kol_address = who
     if kol_address:
-        texts += [bodies[(box, str(meta["email_id"]))].get("body", "") for box, meta in candidates
+        texts += [t for box, meta in candidates
                   if box != sent_box() and sender_address(meta.get("sender")) == who
-                  and (box, str(meta["email_id"])) in bodies]
+                  and (t := known_text((box, str(meta["email_id"]))))]
     kol_msg = next((m for m in reversed(out) if not m["own"] and not is_skippable(m)), None)
     # Any message of the conversation can be answered: the page fills To and Cc from its sender and recipients,
     # leaving out our own address ("me").
+    # refreshing: some index was old and is being read again; the page asks once more a moment later
+    refreshing = bool(threaded and STALE_INDEX_OK and usable_indexes()[1])
     return JSONResponse({"messages": out, "subject": msg.get("subject"), "partial": partial, "me": self_address(),
+                         "refreshing": refreshing,
+                         "summary": await summary_view(summary_person(msg)) if linked else None,
                          "truncated": truncated and not partial,
                          "channels": known_channels(kol_address, texts), "kol_address": kol_address,
                          "kol_name": display_name(kol_msg) if kol_msg else "",
@@ -7906,15 +8625,25 @@ latest_search = [""]
 HIT_HEADER, HIT_BODY, HIT_LOOSE = 0, 1, 2  # sender/recipients/subject; body or Chinese translation; server only
 
 
-def search_rank(test, zh: set[str], box: str, e: dict) -> int | None:
+def search_rank(test, zh: set[str], box: str, e: dict, stored: set | None = None,
+                texts: dict | None = None) -> int | None:
     """HIT_HEADER, HIT_BODY, HIT_LOOSE when the body is not cached here (only the server's substring search vouches
-    for it), or None: the cached body was read and nothing matches."""
+    for it), or None: the cached body was read and nothing matches. stored, texts: the mail store's keys and the
+    texts of its rows that passed the substring prefilter (search_local); a stored mail outside texts cannot match."""
     headers = "\n".join([e.get("sender") or "", " ".join(e.get("recipients") or []), e.get("subject") or ""])
     if test(headers):
         return HIT_HEADER
     if e.get("message_id") and e["message_id"] in zh:
         return HIT_BODY
-    body = (bodies.get((box, str(e["email_id"]))) or {}).get("body") or ""
+    key = (box, str(e["email_id"]))
+    memory = bodies.get(key)
+    if memory is not None and memory.get("body"):
+        return HIT_BODY if test(memory["body"]) else None
+    if texts is not None and key in texts:
+        return HIT_BODY if test(texts[key]) else None
+    if stored and key in stored:
+        return None  # its text is on this computer and does not hold the word
+    body = known_text(key) if stored is None else ""
     if body:
         return HIT_BODY if test(body) else None
     if test.needle in headers.casefold():
@@ -7922,16 +8651,32 @@ def search_rank(test, zh: set[str], box: str, e: dict) -> int | None:
     return HIT_LOOSE  # not cached, or a mail with no text part: nothing here to check
 
 
-def search_local(q: str) -> list[tuple[str, dict, int]]:
-    """Instant: the folder indexes (every message of each folder), their cached bodies and Chinese translations."""
+async def search_stored(q: str) -> tuple[set, dict]:
+    """The mail store's keys and the texts that hold the query's first word (search_local), read off the loop."""
+    s = store()
+    if s is None:
+        return set(), {}
+    try:
+        return await asyncio.to_thread(lambda: (s.keys(current_account.get()), s.matching(
+            current_account.get(), q.split()[0] if searchmatch.by_words(q) else q)))
+    except Exception as e:  # noqa: BLE001  the store is a cache: search what is in memory
+        log("mail store search failed", err_text(e))
+        return set(), {}
+
+
+def search_local(q: str, stored: set | None = None, texts: dict | None = None) -> list[tuple[str, dict, int]]:
+    """Instant: the folder indexes (every message of each folder), the bodies in memory and in the mail store, and
+    the Chinese translations. The store is asked once for the mails that hold the query's first word (or the whole
+    query in a script without spaces) as a plain substring; searchmatch then decides, as for any text."""
     test = searchmatch.matcher(q)
     # an English query is matched in the original text; a translation only adds hits for a Chinese one
     zh = set() if searchmatch.by_words(q) else cache.matching(q)
+    stored, texts = (stored or set()), (texts or {})
     hits = []
     for box in search_boxes():
         entry = folder_index.get(box)
         for e in entry[1] if entry else []:
-            rank = search_rank(test, zh, box, e)
+            rank = search_rank(test, zh, box, e, stored, texts)
             if rank in (HIT_HEADER, HIT_BODY):
                 hits.append((box, e, rank))
     return hits
@@ -7973,7 +8718,8 @@ async def api_search(request: Request):
     if not q or len(q) > 200:
         return bad("请输入 1 到 200 个字的关键词")
     await folders_known()
-    hits, failed, capped = search_local(q), [], []
+    stored, texts = await search_stored(q)
+    hits, failed, capped = search_local(q, stored, texts), [], []
     if request.query_params.get("scope") == "all":
         latest_search[0] = q
         server, failed = await coalesced(("search", q), lambda: search_server(q))
@@ -8000,8 +8746,32 @@ async def api_search(request: Request):
     unique.sort(key=lambda h: min(parse_date(h[1].get("date")) or epoch, now), reverse=True)
     unique.sort(key=lambda h: h[2])  # stable: the newest first within each rank
     rows = cache.get_many([e["message_id"] for _, e, _ in unique if e.get("message_id")])
-    return JSONResponse({"emails": [list_row(box, e, rows) for box, e, _ in unique], "failed": failed,
-                         "capped": capped, "loose": sum(1 for *_, rank in unique if rank == HIT_LOOSE)})
+    shown = [{**list_row(box, e, rows), **({"snippet": snip} if rank == HIT_BODY and (snip := search_snippet(
+        q, box, e, rows, texts)) else {})} for box, e, rank in unique]
+    # v1.2: with the mail store the primary mailbox is searched here whole; the server is asked only on request.
+    # Another mailbox keeps its newest page only, so its server search still follows on its own.
+    return JSONResponse({"emails": shown, "failed": failed, "capped": capped,
+                         "loose": sum(1 for *_, rank in unique if rank == HIT_LOOSE),
+                         "server_auto": not (store() is not None and is_primary()),
+                         "stored": backfill_progress(stored) if is_primary() and store() is not None else None})
+
+
+SNIPPET_AROUND = 60  # characters shown on each side of a body hit (option a of the v1.2 plan)
+
+
+def search_snippet(q: str, box: str, e: dict, rows: dict, texts: dict | None = None) -> str:
+    """A line of the body (or of its Chinese) around the place the query matches by the search's own rule (a word
+    start: "Ark" never shows the signature's "Marketing"), for the result row."""
+    key = (box, str(e["email_id"]))
+    body = (texts or {}).get(key) or known_text(key)
+    tr = rows.get(e.get("message_id") or "") or {}
+    for text in (own_words(body), tr.get("body_zh") or ""):
+        flat = " ".join((text or "").split())
+        i = searchmatch.find(q, flat)
+        if i >= 0:
+            start, end = max(0, i - SNIPPET_AROUND), min(len(flat), i + len(q) + SNIPPET_AROUND)
+            return ("…" if start else "") + flat[start:end] + ("…" if end < len(flat) else "")
+    return ""
 
 
 # ---------------------------------------------------------------- attachment safety
@@ -8651,6 +9421,7 @@ async def checked_attachment(mailbox: str, email_id: str, name: str, part: int |
         refused, caution = await coalesced(("attachment", str(path), deep), fetch)
     except MailError:
         bodies.pop((mailbox, email_id), None)  # possibly moved by the triage job: re-read the message next time
+        forget_on_disk(mailbox, [email_id])
         raise
     return (None if refused else path), refused, caution
 
@@ -8787,7 +9558,7 @@ async def gather_reply_context(mailbox: str, email_id: str) -> dict:
         ours = [m for m in ours if m.get("message_id") != msg.get("message_id")]
     t = {} if own else cache.get(msg.get("message_id") or "") or {}
     zh = t.get("body_zh") if t.get("body_zh") and t.get("body_hash") == body_hash(msg.get("body", "")) else ""
-    found = await email_materials(([] if own else [{**msg, "mailbox": mailbox}]) + earlier)
+    found = await email_materials(([] if own else [{**msg, "mailbox": mailbox}]) + earlier, ours=ours)
     return {"mailbox": mailbox, "email_id": email_id, "kol": kol, "person": person, "msg": msg, "zh": zh or "",
             "earlier": earlier,
             "ours": ours, "subject": reply_subject(msg.get("subject") or ""), "materials": found,
@@ -8857,6 +9628,7 @@ async def read_visual(path: Path) -> dict:
         if not text:
             raise materials.Unreadable("扫描版 PDF，没有文字层，CodeMaker 后端读不了，请自己打开看")
         return {"what_zh": "PDF 文件（本地提取的文字，表格和图片里的数字可能缺失）", "transcript": text}
+    call_kind("material")  # counted apart in the usage and timing logs (it was "other")
     return await run_claude(materials.READ_SYSTEM, "Transcribe the attached file.", materials.READ_SCHEMA,
                             TRANSLATE_MODEL, timeout=200, files=[path])
 
@@ -8871,24 +9643,93 @@ def day_label(value) -> str:
     return when.astimezone(autoreply.TZ).strftime("%m-%d") if when else ""
 
 
-async def email_materials(mails: list[dict]) -> list[dict]:
-    """Attachments and links of the KOL's mails (the latest first), each attachment through checked_attachment."""
+def our_picture_files() -> list[Path]:
+    """Our signature pictures as they leave in a mail: the owner's own name and banner pictures, the team banner."""
+    found = [signing.picture(kind) for kind in signature.KINDS] + [signature.DEFAULT_BANNER]
+    return list(dict.fromkeys(p for p in found if p and p.is_file()))
+
+
+our_digests: dict[tuple[str, int, int], str] = {}  # (path, size, mtime) of one of our pictures -> its sha256
+
+
+def our_picture_digests() -> set[str]:
+    out = set()
+    for p in our_picture_files():
+        try:
+            st = p.stat()
+            key = (str(p), st.st_size, st.st_mtime_ns)
+            if key not in our_digests:
+                our_digests[key] = materials.sha256(p)
+            out.add(our_digests[key])
+        except OSError:
+            continue
+    return out
+
+
+def sent_picture_names(ours: list[dict] | None) -> set[str]:
+    """The names of the pictures we attached in this conversation: a KOL's reply that quotes our mail carries them
+    back. Pictures only: a document of the same name (the contract they signed) is theirs to read."""
+    return {n.strip().lower() for m in ours or [] for n in m.get("attachments") or []
+            if isinstance(n, str) and attachment_ext(n) in IMAGE_TYPES}
+
+
+# Names every mail program gives a picture of its own (image001.png, IMG_2041.jpg, Screenshot 2026-12-01.png): one
+# of these in a KOL's mail is as likely theirs as ours, so only its content (our_picture_digests) can say.
+GENERIC_PICTURE = re.compile(r"(image|img|photo|picture|pic|screenshot|screen ?shot|snapshot|scan|unnamed|attachment|"
+                             r"file|download|whatsapp image|截图|截屏|图片|照片|微信图片|屏幕截图)(?:[\W_\d].*)?",
+                             re.IGNORECASE)
+
+
+def quoted_back(name: str, ours_pictures: set[str]) -> bool:
+    """One of our own pictures in a KOL's mail, known by its name alone (no download needed): our signature
+    pictures, or a picture of ours with a name of its own that we sent in this conversation."""
+    if mailserver.is_signature_picture(name):
+        return True
+    stem = name.strip().rsplit(".", 1)[0]
+    return attachment_ext(name) in IMAGE_TYPES and name.strip().lower() in ours_pictures \
+        and not GENERIC_PICTURE.fullmatch(stem)
+
+
+async def email_materials(mails: list[dict], ours: list[dict] | None = None) -> list[dict]:
+    """Attachments and links of the KOL's mails (the latest first), each attachment through checked_attachment.
+    Our own pictures quoted back are left out without a word to the owner: they are not the KOL's, and they took
+    the place of real files (MAX_FILES). Known by name (our signature pictures, a picture we sent with a name of its
+    own) they are never fetched; a renamed copy of our banner is known by its bytes once fetched, and from then on
+    is skipped like the others.
+    ours: our mails of this conversation, whose picture names come back in their replies."""
     files, texts = [], []
+    ours_pictures = sent_picture_names(ours)
+    skipped = 0
     for i, m in enumerate(mails):
         source = "最新这封邮件" if i == 0 else f"{day_label(m.get('date')) or '更早'} 的邮件"
         box, email_id = m.get("mailbox"), str(m.get("email_id") or "")
         for name in m.get("attachments") or []:
             if not isinstance(name, str) or not name.strip():
                 continue
+            # Its reading is kept under where the mail is, so the next draft of this conversation downloads nothing;
+            # the Message-ID tells a mail apart from a later one that got the same UID.
+            key = f"mail:{current_account.get()}:{box}:{email_id}:{m.get('message_id') or ''}:{name}" \
+                if box and email_id.isdigit() else ""
+            if quoted_back(name, ours_pictures) or \
+                    (key and gatherer.cache.get(materials.entry_key(key)) == materials.OURS_MARK):
+                skipped += 1
+                continue
 
             async def fetch(box=box, email_id=email_id, name=name) -> materials.Fetched:
                 if not (box and email_id.isdigit()):
                     raise materials.Unreadable("找不到这封邮件所在的文件夹")
                 path, refused, _ = await checked_attachment(box, email_id, name)
+                if path is not None and attachment_ext(name) in IMAGE_TYPES \
+                        and await asyncio.to_thread(materials.sha256, path) in our_picture_digests():
+                    raise materials.OurOwn(name)  # our banner under another name (image001.png)
                 return materials.Fetched(path=path, refusal=refused)
-            files.append(materials.FileEntry(source, name, fetch))
+            files.append(materials.FileEntry(source, name, fetch, key=key))
         texts.append((source, own_words(m.get("body") or "")))
-    return await gather_materials(files, texts)
+    found = await gather_materials(files, texts)
+    if skipped:  # for the model only (notify=False: the owner is not told): they exist, and are not to be asked for
+        found.append(materials.material("这次对话", f"{skipped} 张按名字看是我方自己的图（签名图、我们发过的图）",
+                                         materials.LISTED, reason="引用回来的我方图片，没读", notify=False))
+    return found
 
 
 TG_READABLE = IMAGE_TYPES | {"txt"}  # what inspect_document turns into an image or text
@@ -9044,7 +9885,7 @@ def addresses(value) -> tuple[list[str], list[str]]:
 
 async def gather_compose_context(who: str) -> dict:
     ours, earlier = await indexed_history(who, None)
-    return {"earlier": earlier, "ours": ours, "materials": await email_materials(earlier) if earlier else []}
+    return {"earlier": earlier, "ours": ours, "materials": await email_materials(earlier, ours=ours) if earlier else []}
 
 
 async def compose_context(body: dict) -> tuple[str, dict]:
@@ -9204,18 +10045,47 @@ def text_hash(text: str) -> str:
     return body_hash(strip_hidden((text or "").replace("\r\n", "\n")).strip())
 
 
-async def side_by_side(text: str) -> dict:
+PARAGRAPH_ZH_MAX = 3000  # verified paragraph translations kept for reuse
+paragraph_zh: collections.OrderedDict[str, str] = collections.OrderedDict()  # text_hash(paragraph) -> its Chinese
+
+
+def known_paragraph(paragraph: str) -> str | None:
+    key = text_hash(paragraph)
+    zh = paragraph_zh.get(key)
+    if zh is not None:
+        paragraph_zh.move_to_end(key)
+    return zh
+
+
+def keep_paragraph(paragraph: str, zh: str) -> None:
+    paragraph_zh[text_hash(paragraph)] = zh
+    paragraph_zh.move_to_end(text_hash(paragraph))
+    while len(paragraph_zh) > PARAGRAPH_ZH_MAX:
+        paragraph_zh.popitem(last=False)
+
+
+async def side_by_side(text: str, light: bool = False, again: bool = False) -> dict:
     """Paragraph-by-paragraph Chinese for exactly this text. ok is False when some paragraph could not be verified;
-    those rows carry failed=True and no Chinese, so a copied original is never shown as the translation."""
+    those rows carry failed=True and no Chinese, so a copied original is never shown as the translation.
+    light: the text is a pure translation of the owner's Chinese (v1.2): on Claude its second try stays on the
+    translator (Sonnet) instead of the drafting model; CodeMaker keeps its usual two tries."""
     paragraphs = replyflow.split_paragraphs(text)
     todo = [i for i, p in enumerate(paragraphs) if replyflow.needs_translation(p, SIGNATURE)]
     rows, bad_rows = [{"orig": p, "zh": p, "same": True} for p in paragraphs], []
+    retry = TRANSLATE_MODEL if light and AI.backend == "claude" else DRAFT_MODEL
+    # A paragraph verified before (an earlier version of this draft) keeps its Chinese: a revision or a hand edit
+    # sends only the paragraphs that changed. again: the owner asked for the whole side-by-side anew.
+    reused = {} if again else {i: zh for i in todo if (zh := known_paragraph(paragraphs[i])) is not None}
+    for i, zh in reused.items():
+        rows[i] = {"orig": paragraphs[i], "zh": zh, "same": False}
+    todo = [i for i in todo if i not in reused]
     if todo:
-        for role in (TRANSLATE_MODEL, DRAFT_MODEL):  # a second, stronger try when the first answer fails the check
+        for attempt, role in enumerate((TRANSLATE_MODEL, retry)):  # a second, stronger try when the first fails
             boundary = secrets.token_hex(8)
             user = user_message(boundary, [section(boundary, "PARAGRAPHS",
                                                    json.dumps([paragraphs[i] for i in todo], ensure_ascii=False))])
             call_kind("backtranslate")
+            call_effort(CHECK_EFFORT if attempt == 0 else None)  # the retry: the model's own default effort
             try:
                 result = await run_claude(replyflow.BACKTRANSLATE_SYSTEM, user, replyflow.PARAGRAPHS_SCHEMA, role,
                                           timeout=180)
@@ -9225,10 +10095,15 @@ async def side_by_side(text: str) -> dict:
             except ClaudeError as e:
                 log("side-by-side failed", role, err_text(e))
                 zh = []
-            rows, bad_rows = replyflow.pair_up(paragraphs, todo, zh)
+            fresh, bad_rows = replyflow.pair_up(paragraphs, todo, zh)
+            for i in todo:
+                rows[i] = fresh[i]
             if not bad_rows:
                 break
             log("side-by-side rejected", role, len(bad_rows), "of", len(todo))
+        for i in todo:
+            if i not in bad_rows and not rows[i].get("same"):
+                keep_paragraph(paragraphs[i], rows[i]["zh"])
     for i in bad_rows:
         rows[i] = {"orig": paragraphs[i], "zh": "", "same": False, "failed": True}
     digest = text_hash(text)
@@ -9240,6 +10115,92 @@ async def side_by_side(text: str) -> dict:
             "error": "" if not bad_rows else f"有 {len(bad_rows)} 段没能生成可信的中文对照，请点“重新对照”再试"}
 
 
+# ---------------------------------------------------------------- pure translation ("翻译我写的中文", v1.2)
+# The owner's finished Chinese goes into the other side's language and nothing else: no history, no attachments, no
+# playbook, no rule check, no owner check. The draft comes back at once with pairs_pending, and the page asks for
+# the verified side-by-side (/api/reply/pairs with mode=translate) before it can send. A revision of the translation
+# (修改意见) still goes the usual way (checked_draft), with the whole context.
+
+THEIR_EXCERPT = 800  # characters of the other side's latest words: enough to tell their language and register
+
+
+def translate_role() -> str:
+    """Claude: the translator (Sonnet 5.5). CodeMaker: the model it used for this before, the drafting one (the
+    owner's decision of 2026-12-05: on CodeMaker, keep its default)."""
+    return TRANSLATE_MODEL if AI.backend == "claude" else DRAFT_MODEL
+
+
+PURE_COMPLIANCE = {"checked": False, "ok": True, "skipped": "translate", "revisions": 0, "fixed": [], "broken": [],
+                   "waived": [], "missed": []}
+
+
+async def translate_own(text: str, *, channel: str = "email", language: str = "auto", their_latest: str = "",
+                        subject: str | None = None) -> dict:
+    """The owner's Chinese in the other side's language. subject: for a new email (None for a reply): the owner's
+    subject, or "" to have one written from the text."""
+    boundary = secrets.token_hex(8)
+    compose = subject is not None
+    system = replyflow.translate_reply_system(OWNER, signature=SIGNATURE, channel=channel, subject=compose)
+    parts = replyflow.translate_sections(boundary, text, language, their_latest[:THEIR_EXCERPT], subject or "")
+    note_activity()
+    call_kind("translate_own")
+    result = await run_claude(system, user_message(boundary, parts),
+                              replyflow.TRANSLATE_COMPOSE_SCHEMA if compose else replyflow.TRANSLATE_REPLY_SCHEMA,
+                              translate_role(), timeout=180)
+    reply, warnings = clean_reply(result["reply_body"], channel)
+    lost = replyflow.lost_pictures(text, reply)
+    if lost:
+        warnings.append("⚠️ 译文里没有 " + "、".join(f"[image: {n}]" for n in lost)
+                        + " 这一行了。在要放图的地方单独一行补上它；确实不要这张图，在下面把它去掉")
+    # A translation adds no facts: a number, link or address the owner's Chinese does not have (their latest words
+    # are untrusted and were in the prompt) is pointed out, whatever the side-by-side later says about it.
+    added = [f for f in new_figures(reply, text, SIGNATURE) if not (f.isdigit() and len(f) == 1)] + \
+        [a for a in dict.fromkeys(ADDRESS.findall(reply)) if a.lower() not in (text + SIGNATURE).lower()]
+    if added:
+        warnings.append("⚠️ 译文里有你的中文里没有的数字、链接或邮箱：" + "、".join(added[:8])
+                        + "。翻译不该加内容，核对清楚再发")
+    out = {"reply_language": str(result.get("reply_language") or ""), "reply_body": reply,
+           "notes_zh": "按你写的中文直译：没有对照谈判手册，也没有做合规检查。", "needs_approval_zh": "无",
+           "warnings": warnings, "compliance": dict(PURE_COMPLIANCE), "pairs_pending": True}
+    if compose:
+        out["subject"] = subject or strip_hidden(re.sub(r"[\r\n]+", " ", str(result.get("subject") or ""))).strip()[:200]
+    return out
+
+
+async def translate_reply_target(mailbox: str, email_id: str) -> dict:
+    """The little a pure translation of a reply needs: who it goes to, the subject, and the other side's latest
+    words (to tell their language). The answered mail is normally in the body cache already; when it is not, it is
+    read on the page's own session (as opening it is), never behind the background lists of the bg session."""
+    msg = await load_body(mail, mailbox, email_id)
+    own = sender_address(msg.get("sender", "")) == self_address()
+    kol = main_address(msg) if own else ("" if is_skippable(msg) else sender_address(msg.get("sender", "")))
+    if not kol:
+        raise ReplyRefused("这封邮件没有可回复的对方")
+    known = {} if own else cache.get(msg.get("message_id") or "") or {}
+    # a follow-up of our own mail: their language is in what they last wrote, not in ours
+    their = await latest_words_from(kol) if own else own_words(msg.get("body") or "")
+    return {"kol": kol, "subject": reply_subject(msg.get("subject") or ""),
+            "language": str(known.get("language") or "auto")[:40], "their_latest": their}
+
+
+async def latest_words_from(address: str) -> str:
+    """The latest words this person sent us, from the folder indexes and the body cache (one read at most)."""
+    if not address:
+        return ""
+    entries = await indexed_entries()
+    theirs = [(box, e) for box, e in entries if box != sent_box() and sender_address(e.get("sender") or "") == address]
+    if not theirs:
+        return ""
+    box, meta = max(theirs, key=thread_when)
+    full = meta if "body" in meta else cached_body((box, str(meta["email_id"])))
+    if full is None:
+        try:
+            full = await load_body(mail, box, str(meta["email_id"]))
+        except MailError:
+            return ""
+    return own_words(full.get("body") or "")
+
+
 async def checked_draft(ctx: dict, *, mode: str = "draft", strategy: dict | None = None, notes: str = "",
                         previous: str = "", feedback: str = "", history: list[str] | None = None) -> tuple[dict, dict]:
     """write_draft held to the owner's instructions and the hard rules (enforce_rules): the draft and its Chinese
@@ -9249,6 +10210,115 @@ async def checked_draft(ctx: dict, *, mode: str = "draft", strategy: dict | None
                               history=history, boundary=boundary)
     return await enforce_rules(ctx, draft, mode=mode, strategy=strategy, notes=notes, feedback=feedback,
                                history=history, boundary=boundary)
+
+
+# ---------------------------------------------------------------- the draft first, its checks after (v1.2)
+# The page shows a draft as soon as it is written; the side-by-side, the rule check, the owner check and any
+# rewrite they need (enforce_rules, unchanged) run behind it as a task the page asks about (/api/reply/check). The
+# body stays read-only and sending stays shut until the task is done. The phone keeps checked_draft (all at once).
+
+CHECK_KEEP = 3600  # seconds a finished check is kept for the page to fetch
+draft_checks: dict[str, dict] = {}
+
+
+def start_checks(ctx: dict, draft: dict, *, mode: str, strategy: dict | None = None, notes: str = "",
+                 feedback: str = "", history: list[str] | None = None, boundary: str = "") -> str:
+    """Runs enforce_rules on this draft in the background; returns the id the page polls."""
+    now = time.time()
+    for key in [k for k, e in draft_checks.items() if now - e["at"] > CHECK_KEEP and e["state"] in ("done", "failed")]:
+        draft_checks.pop(key, None)
+    check_id = secrets.token_hex(12)
+    entry = {"at": now, "state": "checking", "result": None, "error": "", "account": current_account.get()}
+    draft_checks[check_id] = entry
+
+    def progress(state: str) -> None:
+        entry["state"] = state
+
+    async def run():
+        try:
+            with feed.working("thinking"):
+                final, pairs = await enforce_rules(ctx, draft, mode=mode, strategy=strategy, notes=notes,
+                                                   feedback=feedback, history=history, boundary=boundary,
+                                                   progress=progress)
+            # a rewrite is written by write_draft, which has no strategy_zh: the move the draft said it took stays
+            shown = {k: v for k, v in final.items() if k != "boundary"}
+            if draft.get("strategy_zh") and not shown.get("strategy_zh"):
+                shown["strategy_zh"] = draft["strategy_zh"]
+            entry["result"] = {**shown, "pairs": pairs}
+            entry["state"] = "done"
+        except ClaudeError as e:  # the side-by-side itself could not run: the draft stays, unsendable as it is
+            log("draft checks failed", err_text(e))
+            entry["error"], entry["state"] = err_text(e), "failed"
+        except Exception as e:  # noqa: BLE001
+            entry["error"], entry["state"] = err_text(e), "failed"
+            raise
+        finally:
+            entry["at"] = time.time()
+    spawn(run(), "draft checks")
+    return check_id
+
+
+def staged(draft: dict, check_id: str) -> dict:
+    """The answer of a draft whose checks follow: what the page shows now, and the id of the checks."""
+    shown = {k: v for k, v in draft.items() if k != "boundary"}
+    return {**shown, "check": check_id, "checks_pending": True, "pairs": None, "compliance": None}
+
+
+async def api_reply_check(request: Request):
+    entry = draft_checks.get(request.query_params.get("id", ""))
+    if entry is None or entry["account"] != current_account.get():
+        return bad("检查任务找不到了（可能 KOL Mail 重启过），请重新起草或点“更新对照”", 404)
+    if entry["state"] == "failed":
+        return JSONResponse({"state": "failed", "error": entry["error"]})
+    if entry["state"] != "done":
+        return JSONResponse({"state": entry["state"]})
+    return JSONResponse({"state": "done", **entry["result"]})
+
+
+async def quick_draft(ctx: dict, notes: str = "") -> dict:
+    """一键生成回复: one call reads the person, picks the move (the case library included) and writes the reply."""
+    boundary = secrets.token_hex(8)
+    channel = ctx.get("channel", "email")
+    system = replyflow.quick_system(**prompt_args(boundary, "strategy"), signature=SIGNATURE, channel=channel)
+    parts = replyflow.context_sections(boundary, ctx)
+    if notes:
+        parts.append(section(boundary, "OWNER_NOTES", notes))
+    note_activity()
+    call_kind("quick")
+    result = await run_claude(system, user_message(boundary, parts), replyflow.QUICK_SCHEMA, DRAFT_MODEL, timeout=300)
+    reply, warnings = clean_reply(result["reply_body"], channel)
+    return {"reply_language": result.get("reply_language", ""), "reply_body": reply,
+            "notes_zh": result.get("notes_zh", ""), "strategy_zh": str(result.get("strategy_zh") or "").strip()[:800],
+            "needs_approval_zh": replyflow.approval_with_materials(result.get("needs_approval_zh", ""), ctx),
+            "warnings": warnings, "boundary": boundary}
+
+
+# The move a one-click draft chose is never handed back as CHOSEN_STRATEGY: the prompts rank that section as the
+# owner's, above the hard rules and the playbook, and nobody approved this one. A rewrite or a revision keeps to it
+# through PREVIOUS_DRAFT, which carries it out. (The learning keeps AI picks apart: mode quick, no options.)
+
+
+async def api_reply_recheck(request: Request):
+    """The checks of a draft whose checks never finished (they failed, KOL Mail restarted, the page moved on, or it
+    came back from the autosave): the text as it stands now gets the side-by-side and the rule check, as any staged
+    draft, before it can be sent. Mail (mailbox, email_id, ctx) or chat (key, ctx)."""
+    body = await request.json()
+    text = strip_hidden((body.get("text") or "").replace("\r\n", "\n")).strip()
+    if not text:
+        return bad("正文是空的")
+    notes = (body.get("notes") or "").strip()
+    history = replyflow.clean_history(body.get("feedback_history"))
+    try:
+        if body.get("key"):
+            _, ctx = await chat_context(chat_key(body.get("key")), str(body.get("ctx") or ""))
+        else:
+            _, ctx = await reply_context(body)
+            ctx = with_recipients(ctx, body)
+    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+        return reply_error(e)
+    draft = {"reply_language": str(body.get("language") or "")[:40], "reply_body": text, "notes_zh": "",
+             "needs_approval_zh": "", "warnings": []}
+    return JSONResponse({"check": start_checks(ctx, draft, mode="draft", notes=notes, history=history)})
 
 
 def unchecked(draft: dict, why: str) -> dict:
@@ -9279,7 +10349,8 @@ async def owner_check(owner: list[str], body: str, zh: str,
 
 async def enforce_rules(ctx: dict, draft: dict, *, mode: str = "draft", strategy: dict | None = None, notes: str = "",
                         feedback: str = "", rewrites: int | None = None,
-                        history: list[str] | None = None, boundary: str = "") -> tuple[dict, dict]:
+                        history: list[str] | None = None, boundary: str = "",
+                        progress=None) -> tuple[dict, dict]:
     """The draft and its side-by-side, held to the owner's instructions first and to rules/negotiation_rules.yaml
     (compliance.py) second. Whenever the owner said anything for this reply (notes, earlier feedback, feedback),
     owner_check decides which flagged rules the owner asked for (those stay, and are only mentioned) and which of
@@ -9335,6 +10406,8 @@ async def enforce_rules(ctx: dict, draft: dict, *, mode: str = "draft", strategy
             break
         log("draft sent back, rewriting", revisions + 1, ",".join(v.rule for v in broken),
             f"{len(missed)} owner instruction(s) not done" if missed else "")
+        if progress:
+            progress("rewriting")
         try:
             rewritten = await write_draft(ctx, mode=mode, strategy=strategy, notes=notes, feedback=feedback,
                                           previous=draft["reply_body"], broken=compliance.revision_brief(broken),
@@ -9410,16 +10483,82 @@ async def api_reply_draft(request: Request):
     history = replyflow.clean_history(body.get("feedback_history")) if previous and feedback else []
     if mode == "translate" and not notes:
         return bad("先在输入框里写好中文回复")
-    if mode == "draft" and not (strategy or (previous and feedback)):
-        return bad("先选一个回复策略")
+    # 按我的思路起草 (v1.2): the owner's notes alone are enough to draft from
+    if mode == "draft" and not (strategy or notes or (previous and feedback)):
+        return bad("先写几句思路，或者点“一键生成回复”")
+    if mode == "translate" and not (previous and feedback):
+        return await pure_reply_translation(body, notes)
     try:
         token, ctx = await reply_context(body)
+        ctx = with_recipients(ctx, body)
+        if body.get("stage") == "draft":  # v1.2: the draft now, its checks after (/api/reply/check)
+            boundary = secrets.token_hex(8)
+            with feed.working("thinking"):
+                draft = await write_draft(ctx, mode=mode, strategy=strategy, notes=notes, previous=previous,
+                                          feedback=feedback, history=history, boundary=boundary)
+            check = start_checks(ctx, draft, mode=mode, strategy=strategy, notes=notes, feedback=feedback,
+                                 history=history, boundary=boundary)
+            return JSONResponse({"ctx": token, "to": ctx["kol"], "reply_subject": ctx["subject"],
+                                 **staged(draft, check)})
         with feed.working("thinking"):
-            draft, pairs = await checked_draft(with_recipients(ctx, body), mode=mode, strategy=strategy, notes=notes,
+            draft, pairs = await checked_draft(ctx, mode=mode, strategy=strategy, notes=notes,
                                                previous=previous, feedback=feedback, history=history)
     except (ReplyRefused, OSError, ClaudeError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token, "to": ctx["kol"], "reply_subject": ctx["subject"], **draft, "pairs": pairs})
+
+
+async def api_reply_quick(request: Request):
+    """一键生成回复 (v1.2): the context, one call for the move and the text, then the checks behind the draft."""
+    body = await request.json()
+    notes = (body.get("notes") or "").strip()
+    try:
+        token, ctx = await reply_context(body)
+        ctx = with_recipients(ctx, body)
+        with feed.working("thinking"):
+            draft = await quick_draft(ctx, notes)
+        check = start_checks(ctx, draft, mode="draft", notes=notes, boundary=draft["boundary"])
+    except (ReplyRefused, OSError, ClaudeError) as e:
+        return reply_error(e)
+    return JSONResponse({"ctx": token, "to": ctx["kol"], "reply_subject": ctx["subject"], **staged(draft, check)})
+
+
+async def api_reply_prepare(request: Request):
+    """Option b of the v1.2 plan: the reply box came into use, so the context (history, attachments, links) is
+    gathered now, before any button; a click on a button joins it (reply_context coalesces) or finds it ready."""
+    body = await request.json()
+    if body.get("mailbox") in {folder_role(r) for r in ("junk", "trash", "drafts")}:
+        return bad("这个文件夹里的邮件不提前读")  # no AI reading of attachments for junk nobody means to answer
+    try:
+        token, _ = await reply_context(body)
+    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+        return reply_error(e)
+    return JSONResponse({"ctx": token})
+
+
+async def api_chat_prepare(request: Request):
+    """Option b in a private chat: its context (translations, photos, documents, links) gathered before a button."""
+    body = await request.json()
+    try:
+        token, _ = await chat_context(chat_key(body.get("key")), str(body.get("ctx") or ""))
+    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+        return reply_error(e)
+    return JSONResponse({"ctx": token})
+
+
+async def pure_reply_translation(body: dict, notes: str) -> JSONResponse:
+    mailbox, email_id = body.get("mailbox"), str(body.get("email_id", ""))
+    if not (mailbox and email_id.isdigit()):
+        return bad("参数不完整")
+    try:
+        target = await translate_reply_target(mailbox, email_id)
+        with feed.working("thinking"):
+            draft = await translate_own(notes, language=target["language"], their_latest=target["their_latest"])
+    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+        return reply_error(e)
+    # the context token of the panel stays as it was: a revision gathers the whole context when it needs it
+    return JSONResponse({"ctx": str(body.get("ctx") or ""), "to": target["kol"], "reply_subject": target["subject"],
+                         **draft, "pairs": None})
 
 
 async def api_reply_pairs(request: Request):
@@ -9428,7 +10567,8 @@ async def api_reply_pairs(request: Request):
     if not text:
         return bad("正文是空的")
     try:
-        return JSONResponse(await side_by_side(text))
+        return JSONResponse(await side_by_side(text, light=body.get("mode") == "translate",
+                                               again=body.get("again") is True))
     except ClaudeError as e:
         return reply_error(e)
 
@@ -9527,6 +10667,8 @@ async def api_compose_draft(request: Request):
         return bad("先在要点框里写好中文邮件")
     if mode == "draft" and not (notes or (previous and feedback)):
         return bad("先在要点框里写几句：这封信要跟对方说什么")
+    if mode == "translate" and not (previous and feedback):
+        return await pure_compose_translation(body, notes)
     try:
         token, ctx = await compose_context(body)
         with feed.working("thinking"):
@@ -9540,6 +10682,28 @@ async def api_compose_draft(request: Request):
     return JSONResponse({"ctx": token, "to": ctx["to"], "cc": ctx["cc"], "known": bool(ctx["earlier"] or ctx["ours"]),
                          **draft, "subject": subject, "subject_zh": subject_zh, "subject_ok": subject_ok,
                          "pairs": pairs})
+
+
+async def pure_compose_translation(body: dict, notes: str) -> JSONResponse:
+    """A new email written whole in Chinese: translated only. The subject's side-by-side comes with the body's."""
+    to, wrong = addresses(body.get("to"))
+    cc, wrong_cc = addresses(body.get("cc"))
+    if wrong or wrong_cc:
+        return reply_error(ReplyRefused("这些不像邮箱地址：" + "、".join(wrong + wrong_cc)))
+    if not to:
+        return reply_error(ReplyRefused("先填收件人"))
+    if len(to) + len(cc) > COMPOSE_MAX_RECIPIENTS:
+        return reply_error(ReplyRefused(f"收件人加抄送最多 {COMPOSE_MAX_RECIPIENTS} 个；群发请用群发工具"))
+    language = re.sub(r"[\r\n<>]+", " ", str(body.get("language") or "")).strip()[:40] or "auto"
+    subject = strip_hidden(re.sub(r"[\r\n]+", " ", str(body.get("subject") or ""))).strip()[:200]
+    try:
+        latest = await latest_words_from(to[0]) if language == "auto" else ""
+        with feed.working("thinking"):
+            draft = await translate_own(notes, language=language, their_latest=latest, subject=subject)
+    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+        return reply_error(e)
+    return JSONResponse({"ctx": str(body.get("ctx") or ""), "to": to, "cc": [a for a in cc if a not in to],
+                         "known": bool(latest), **draft, "subject_zh": "", "subject_ok": False, "pairs": None})
 
 
 # bcc and target (the answered message, "mailbox\nemail_id") belong to a reply; feedback_log is the JSON list of the
@@ -9761,6 +10925,7 @@ async def send_reply(body: dict, mailbox: str, email_id: str, who: Recipients, s
         msg = await mail.get_message(mailbox, email_id)  # always live: the send check must not trust caches
     except MessageGone:
         bodies.pop((mailbox, email_id), None)  # moved since it was cached: the next open goes live
+        forget_on_disk(mailbox, [email_id])
         for key in [k for k in lists if k[0] == mailbox]:
             lists.pop(key, None)
         raise
@@ -10074,7 +11239,8 @@ async def api_forward_translate(request: Request):
     try:
         call_kind("forward")
         with feed.working("thinking"):
-            result = await run_claude(FORWARD_TRANSLATE_SYSTEM, user, FORWARD_TRANSLATE_SCHEMA, DRAFT_MODEL,
+            # Claude: the translator (it was the drafting model before v1.2); CodeMaker keeps its drafting model
+            result = await run_claude(FORWARD_TRANSLATE_SYSTEM, user, FORWARD_TRANSLATE_SCHEMA, translate_role(),
                                       timeout=180)
     except ClaudeError as e:
         return reply_error(e)
@@ -10946,6 +12112,7 @@ async def chat_translate(key: str, msgs: list[dict]) -> int:
         user = user_message(boundary, [section(boundary, "PARAGRAPHS", json.dumps([m["text"][:2000] for m in part],
                                                                                     ensure_ascii=False))])
         call_kind("chat_translate")
+        call_effort(TRANSLATE_EFFORT)
         result = await run_claude(replyflow.BACKTRANSLATE_SYSTEM, user, replyflow.PARAGRAPHS_SCHEMA, TRANSLATE_MODEL,
                                   timeout=180)
         zh = [str(x) for x in llm.scrub(result.get("zh") or [])]
@@ -10999,7 +12166,7 @@ async def chat_rows(force: bool = False) -> list[dict]:
     if rows is None:
         chat_rows_cache.update(at=time.time() - 240, error=err_text(error))  # try again in a minute
         raise ReplyRefused(f"读不到 KOL总表：{err_text(error)}")
-    out = []
+    out, ids = [], {}
     for r in rows:
         emails = sheet_emails(r.get("邮箱"))
         row = {"id": chats.plain(r.get("ID"), 12), "kol": chats.plain(r.get("KOL"), 80) or (emails[0] if emails else ""),
@@ -11008,8 +12175,81 @@ async def chat_rows(force: bool = False) -> list[dict]:
                "channel": chats.plain(r.get("频道链接"), 200), "chat": chats.plain(r.get("聊天账号"), 400)}
         if row["id"] or row["email"]:
             out.append(row)
+        if row["id"] and emails:  # an ID on several rows (several projects): all their addresses
+            known = ids.setdefault(row["id"], {"kol": row["kol"], "emails": []})
+            known["emails"] = list(dict.fromkeys(known["emails"] + emails))[:10]
     chat_rows_cache.update(at=time.time(), rows=out, error=None)
+    if ids:
+        save_kol_ids(ids)
     return out
+
+
+# ---------------------------------------------------------------- to-do -> conversation (v1.2)
+# A to-do of the butler names a KOL by its KOL总表 ID only. The ID's addresses (all of them) are kept on disk each
+# time the sheet is read, so a click never waits for the sheet; with none kept yet, the first click reads it once.
+
+KOL_IDS = DATA / "kol_ids.json"
+KOL_ID = re.compile(r"[A-Za-z0-9_-]{1,12}")
+
+
+def save_kol_ids(ids: dict) -> None:
+    try:
+        tmp = KOL_IDS.with_suffix(".tmp")
+        tmp.write_text(json.dumps(ids, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, KOL_IDS)
+    except OSError as e:
+        log("KOL ids not saved", err_text(e))
+
+
+def kol_ids() -> dict:
+    try:
+        data = json.loads(KOL_IDS.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def latest_mail_with(addresses: set[str]) -> dict | None:
+    """The newest mail exchanged with any of these addresses in the conversation folders of every mailbox signed in
+    (from their folder indexes): {account, mailbox, email_id, at}."""
+    best = None
+    for a in ACCOUNTS:
+        if not (a.name and a.address):
+            continue
+        with on_account(a.name):
+            for box in index_boxes():
+                for e in (folder_index.get(box) or (0, []))[1]:
+                    people = {sender_address(e.get("sender") or "")} | \
+                        {sender_address(r) for r in e.get("recipients") or []}
+                    if not people & addresses:
+                        continue
+                    when = thread_when((box, e))
+                    if best is None or when > best["at"]:
+                        best = {"account": a.name, "mailbox": box, "email_id": str(e.get("email_id")), "at": when}
+    return best
+
+
+async def api_kol_locate(request: Request):
+    """Where a KOL of the to-do list is talked to: the newest mail of their conversation and their private chats.
+    Several KOL IDs on one address (an agency) are not guessed between: the page searches instead."""
+    kol_id = request.query_params.get("kol_id", "")
+    if not KOL_ID.fullmatch(kol_id):
+        return bad("KOL ID 不对")
+    ids = kol_ids()
+    if kol_id not in ids and sheet_enabled():
+        with contextlib.suppress(Exception):  # never read: read the sheet once now
+            await chat_rows(force=not ids)
+        ids = kol_ids()
+    entry = ids.get(kol_id) or {}
+    emails = {e for e in entry.get("emails") or [] if isinstance(e, str)}
+    shared = bool(emails) and any(k != kol_id and emails & set(v.get("emails") or []) for k, v in ids.items()
+                                  if isinstance(v, dict))
+    convs = [c for c in CHATS.convs() if c.get("kol_id") == kol_id or (c.get("kol_email") or "").lower() in emails]
+    found = None if shared or not emails else latest_mail_with(emails)
+    mail_at = found.pop("at") if found else None
+    return JSONResponse({"kol": entry.get("kol") or "", "mail": found, "shared": shared,
+                         "chats": [c["key"] for c in sorted(convs, key=lambda c: c.get("last_at") or "", reverse=True)],
+                         "mail_at": mail_at.isoformat() if mail_at else None})
 
 
 async def refresh_chat_rows():
@@ -11307,18 +12547,62 @@ async def api_chat_draft(request: Request):
         return bad("先在输入框里写好中文回复")
     if mode == "draft" and not (strategy or notes or (previous and feedback)):
         return bad("先选一个回复策略，或者写几句要点")
+    if mode == "translate" and not (previous and feedback):
+        return await pure_chat_translation(body, notes)
     try:
         key = chat_key(body.get("key"))
         token, ctx = await chat_context(key, str(body.get("ctx") or ""))
+        # the owner's earlier change requests for this reply still hold, as in a mail reply
+        history = replyflow.clean_history(body.get("feedback_history")) if previous and feedback else []
+        if body.get("stage") == "draft":  # v1.2: the draft now, its checks after (/api/reply/check)
+            boundary = secrets.token_hex(8)
+            with feed.working("thinking"):
+                draft = await write_draft(ctx, mode=mode, strategy=strategy, notes=notes, previous=previous,
+                                          feedback=feedback, history=history, boundary=boundary)
+            check = start_checks(ctx, draft, mode=mode, strategy=strategy, notes=notes, feedback=feedback,
+                                 history=history, boundary=boundary)
+            return JSONResponse({"ctx": token, "newest": ctx["newest"], **staged(draft, check)})
         with feed.working("thinking"):
-            # the owner's earlier change requests for this reply still hold, as in a mail reply
-            history = replyflow.clean_history(body.get("feedback_history")) if previous and feedback else []
             draft, pairs = await checked_draft(ctx, mode=mode, strategy=strategy, notes=notes, previous=previous,
                                                feedback=feedback, history=history)
     except (ReplyRefused, OSError, ClaudeError, MailError) as e:
         return reply_error(e)
     # newest: the last message the draft saw, either side; sending checks nothing came in or went out since
     return JSONResponse({"ctx": token, "newest": ctx["newest"], **draft, "pairs": pairs})
+
+
+async def api_chat_quick(request: Request):
+    """一键生成回复 in a private chat (v1.2), as in a mail reply."""
+    body = await request.json()
+    notes = (body.get("notes") or "").strip()
+    try:
+        key = chat_key(body.get("key"))
+        token, ctx = await chat_context(key, str(body.get("ctx") or ""))
+        with feed.working("thinking"):
+            draft = await quick_draft(ctx, notes)
+        check = start_checks(ctx, draft, mode="draft", notes=notes, boundary=draft["boundary"])
+    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+        return reply_error(e)
+    return JSONResponse({"ctx": token, "newest": ctx["newest"], **staged(draft, check)})
+
+
+async def pure_chat_translation(body: dict, notes: str) -> JSONResponse:
+    """A chat reply written whole in Chinese: translated only, from the chat's stored messages (nothing is read)."""
+    try:
+        key = chat_key(body.get("key"))
+        if not CHATS.conv(key):
+            raise ReplyRefused("找不到这个会话")
+        msgs = CHATS.messages(key, CHAT_CONTEXT_MSGS)
+        theirs = [m for m in msgs if not m["out"]]
+        if not theirs:
+            raise ReplyRefused("对方还没发过消息，先在聊天软件里打个招呼")
+        latest = "\n".join(m.get("text") or "" for m in theirs[-5:])[-THEIR_EXCERPT:]  # their newest words
+        with feed.working("thinking"):
+            draft = await translate_own(notes, channel="telegram", their_latest=latest)
+    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+        return reply_error(e)
+    # newest: what api_chat_send checks the conversation against, as for any draft
+    return JSONResponse({"ctx": str(body.get("ctx") or ""), "newest": msgs[-1]["id"], **draft, "pairs": None})
 
 
 def chat_parts(text: str, zh) -> list[dict]:
@@ -11953,7 +13237,7 @@ async def api_todo_add(request: Request):
 # Open on the login screen too (everything else needs a mailbox): these exactly, and what starts with LOGIN_PREFIXES.
 LOGIN_PATHS = {"/api/status", "/api/accounts", "/api/accounts/add"}
 LOGIN_PREFIXES = ("/api/skin", "/api/pet", "/api/update", "/api/feedback")
-MAILBOX_PATHS = ("/api/status", "/api/folders", "/api/messages", "/api/message", "/api/translation",
+MAILBOX_PATHS = ("/api/status", "/api/folders", "/api/messages", "/api/message", "/api/translation", "/api/summary",
                  "/api/retranslate", "/api/thread", "/api/search", "/api/attachment", "/api/reply/", "/api/send",
                  "/api/channels", "/api/move", "/api/flag", "/api/compose/", "/api/forward/", "/api/read")
 
@@ -12030,6 +13314,11 @@ async def lifespan(app):
     except Exception as e:  # noqa: BLE001  never in the way of starting
         log("mailbox move failed", err_text(e))
     loops = [] if LOGGED_OUT else [mail.run(), bg.run(), finder.run(), translator_loop(), prefetch_loop()]
+    if SUMMARY_ON and MAILSTORE and not LOGGED_OUT and (not DEV or os.environ.get("KOL_DEV_SUMMARY") == "1"):
+        loops.append(summary_loop())
+    # a dev copy reads the real mailbox: it backfills only when asked (KOL_DEV_BACKFILL=1, for measuring)
+    if MAILSTORE and not LOGGED_OUT and (not DEV or os.environ.get("KOL_DEV_BACKFILL") == "1"):
+        loops.append(backfill_loop())
     if not DEV and not LOGGED_OUT:  # a dev copy next to the real service must never answer, notify, log or send anything
         loops += [scan_loop(), tg.run(), telegram_loop(), sheet_loop(), sheet_channels_loop(), mobile_loop(),
                   case_worker(), awake_loop(), tg_sync_loop(), popo_sync_loop(), telegram_speedup(), learning_loop(),
@@ -12038,8 +13327,8 @@ async def lifespan(app):
             loops.append(fold_loop())
     if not DEV or os.environ.get("KOL_PET") == "1":  # a dev copy shows its own pet only when asked
         loops.append(keeper.run())
-    if autoreport.enabled():
-        loops.append(autoreport_loop())
+    if not DEV:  # an address set on the 设置 page later turns reporting on: the loop is there already
+        loops += [autoreport_loop(), feedback_loop()]
     tasks = [asyncio.create_task(c) for c in loops]
     log(f"KOL Mail ready at http://{HOST}:{PORT}/  ({AI.label()}: {AI.binary()})"
         + ("  -- no mailbox yet: the page asks to sign in" if LOGGED_OUT else ""))
@@ -12062,6 +13351,9 @@ routes = [
     Route("/api/todo", api_todo),
     Route("/api/todo/act", api_todo_act, methods=["POST"]),
     Route("/api/todo/add", api_todo_add, methods=["POST"]),
+    Route("/api/kol/locate", api_kol_locate),
+    Route("/api/summary", api_summary),
+    Route("/api/summary/redo", api_summary_redo, methods=["POST"]),
     Route("/api/accounts", api_accounts),
     Route("/api/accounts/add", api_accounts_add, methods=["POST"]),
     Route("/api/accounts/remove", api_accounts_remove, methods=["POST"]),
@@ -12099,6 +13391,10 @@ routes = [
     Route("/api/reply/strategies", api_reply_strategies, methods=["POST"]),
     Route("/api/reply/draft", api_reply_draft, methods=["POST"]),
     Route("/api/reply/pairs", api_reply_pairs, methods=["POST"]),
+    Route("/api/reply/quick", api_reply_quick, methods=["POST"]),
+    Route("/api/reply/check", api_reply_check),
+    Route("/api/reply/prepare", api_reply_prepare, methods=["POST"]),
+    Route("/api/reply/recheck", api_reply_recheck, methods=["POST"]),
     Route("/api/reply/zhedit", api_reply_zhedit, methods=["POST"]),
     Route("/api/compose/draft", api_compose_draft, methods=["POST"]),
     Route("/api/compose/send", api_compose_send, methods=["POST"]),
@@ -12111,7 +13407,7 @@ routes = [
     Route("/api/reply/preview", api_reply_preview, methods=["POST"]),
     Route("/api/reply/unupload", api_reply_unupload, methods=["POST"]),
     Route("/api/feedback", api_feedback, methods=["POST"]),
-    Route("/api/selfcheck", api_selfcheck, methods=["POST"]),
+    Route("/api/feedback/address", api_feedback_address, methods=["GET", "POST"]),
     Route("/api/setup", api_setup, methods=["GET", "POST"]),
     Route("/api/sheet", api_sheet),
     Route("/api/sheet/pick", api_sheet_pick, methods=["POST"]),
@@ -12151,6 +13447,8 @@ routes = [
     Route("/api/chat/ignore", api_chat_ignore, methods=["POST"]),
     Route("/api/chat/strategies", api_chat_strategies, methods=["POST"]),
     Route("/api/chat/draft", api_chat_draft, methods=["POST"]),
+    Route("/api/chat/quick", api_chat_quick, methods=["POST"]),
+    Route("/api/chat/prepare", api_chat_prepare, methods=["POST"]),
     Route("/api/chat/send", api_chat_send, methods=["POST"]),
     Route("/api/chat/ext", api_chat_ext, methods=["GET", "POST"]),
     Route("/ext/discord/hello", ext_hello, methods=["POST"]),
@@ -12165,8 +13463,26 @@ starlette_app = Starlette(routes=routes, lifespan=lifespan,
                           exception_handlers={MailError: handle_errors, Exception: handle_errors})
 
 
+TIMED_FLAGS = ("quick", "scope", "mode")  # query values that tell variants of one request apart in timing.jsonl
+
+
+def timing_tag(scope) -> str:
+    """'quick=1' and the like, for the few query keys that name a variant (never a search word or an address)."""
+    query = urllib.parse.parse_qs((scope.get("query_string") or b"").decode("latin-1"))
+    return "_".join(f"{k}={query[k][0]}" for k in TIMED_FLAGS if query.get(k) and query[k][0].isalnum())
+
+
 async def app(scope, receive, send):
-    await guard(scope, receive, send, starlette_app)
+    if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+        await guard(scope, receive, send, starlette_app)
+        return
+    note_owner(scope["path"])
+    with timing.measure("http", scope["path"], tag=timing_tag(scope)) as m:
+        async def send_seen(message):
+            if message["type"] == "http.response.start":
+                m.ok = message["status"] < 400  # a refusal or a mail error answered as JSON counts as failed
+            await send(message)
+        await guard(scope, receive, send_seen, starlette_app)
 
 
 def main():

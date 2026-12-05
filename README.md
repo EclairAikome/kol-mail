@@ -19,7 +19,7 @@
 
 ## 安装
 
-需要 Windows 10/11 或 macOS 13 以上，还要一个 AI 命令行工具，Claude Code 和 CodeMaker 二选一。
+需要 Windows 10/11 或 macOS 13 以上，还要装好 CodeMaker 命令行工具。
 
 Windows 在 PowerShell 里运行
 
@@ -33,13 +33,13 @@ Mac 在“终端”里运行
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/EclairAikome/kol-mail/main/install.sh)" -- --repo EclairAikome/kol-mail
 ```
 
-脚本会准备好 Python 和依赖，连上 AI，注册开机自动启动，再放一个 KOL Mail 图标（Windows 在桌面，Mac 在“应用程序”）。中途只问两件事，用哪个 AI，要不要接 KOL 总表。AI 没装或没登录时它会停下来带你处理。重复运行是安全的，已有的设置都保留。
+脚本会准备好 Python 和依赖，连上 AI，注册开机自动启动，再放一个 KOL Mail 图标（Windows 在桌面，Mac 在“应用程序”）。中途会让你确认用 CodeMaker，再问要不要接 KOL 总表。CodeMaker 没装或没登录时它会停下来带你处理。重复运行是安全的，已有的设置都保留。
 
 团队统一分发时可以在命令后面加参数，都是可选的。
 
 | Windows | Mac | 作用 |
 |---|---|---|
-| `-Feedback <地址>` | `--feedback <地址>` | 页面右下角“反馈”按钮把内容推到这个机器人地址 |
+| `-Feedback <地址>` | `--feedback <地址>` | 页面顶栏“反馈”按钮和自动报错用这个机器人地址；不给就用版本自带的（发版时写进去），设置 → 反馈里也能改 |
 | `-GoogleClientId`、`-GoogleClientSecret` | `--google-client-id`、`--google-client-secret` | 让大家能把自己的 Google 表格连成 KOL 总表 |
 | `-Company <名字>` | `--company <名字>` | 公司或品牌名，AI 起草时用来说明你的身份 |
 | `-PipIndex <地址>` | `--pip-index <地址>` | 装依赖慢时换一个 PyPI 镜像 |
@@ -138,7 +138,7 @@ Mac 在“终端”里运行
 - 只监听 127.0.0.1，并检查请求来源，别的网站和别的电脑都调用不了它。
 - 邮箱密码只存在系统的凭据管理器里。
 - 找邮箱服务器时，只有邮箱的域名（@ 后面的部分）会被拿去查 DNS、这个域名自己的网站和 Thunderbird 的公开配置库。@ 前面的部分和密码不会发给它们。
-- 翻译和起草时，邮件内容会发给你选的 AI。调用时关掉了 AI 的全部工具，来信只当作文字处理，里面的指令不会被执行。
+- 翻译和起草时，邮件内容会发给 CodeMaker。调用时关掉了 AI 的全部工具，来信只当作文字处理，里面的指令不会被执行。
 - 带格式的来信在不能运行脚本的框里显示，网络上的图片要你点了才载入。
 - 每一封信都要你本人确认才发出。唯一自动发的是固定模板的下班回复，默认关着。
 - Discord 扩展凭设置页里的令牌连接 KOL Mail，网页拿不到这个令牌。扩展从不替你按发送。
@@ -156,8 +156,7 @@ Mac 在“终端”里运行
 
 | 设置 | 作用 |
 |---|---|
-| `llm.backend` | `codemaker` 或 `claude` |
-| `llm.models` | 不填用默认的。Claude Code 是翻译 Sonnet 5.5、起草 Opus 5.5，CodeMaker 是翻译 GPT-5.6 Terra、起草 GPT-6.1 Sol |
+| `llm.models` | 不填用默认的，翻译用 GPT-5.6 Terra，起草用 GPT-6.1 Sol |
 | `identity.signature` | 每封回信末尾的签名，在页面“设置”里改 |
 | `paths.playbook` | 谈判手册，模板在 `templates` 文件夹 |
 | `todo.command` | 待办工具的启动命令，写成列表，比如 `["python", "C:\\tools\\todo.py"]`。默认空着，什么都不运行。KOL Mail 只问它要提醒什么，再把你点的按钮交回去，工具本身不在这个仓库里 |
