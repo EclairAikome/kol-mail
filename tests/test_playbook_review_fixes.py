@@ -69,7 +69,7 @@ def test_a_review_that_fails_after_the_model_answered_is_not_tried_again_every_m
         return {"hunks": [{"section": "", "op": "insert_after", "anchor": "- 用对方的语言回复。",
                            "new_text": "- 第一封别直接给分成，先报默认档。", "kind": "rule", "touches_rules": [],
                            "evidence_episode_ids": [1], "evidence_quote": "第一封别直接给分成，先报默认档", "why_zh": "x"}]}
-    monkeypatch.setattr(app, "run_claude", fake)
+    monkeypatch.setattr(app, "run_ai", fake)
 
     def disk_full(*a, **k):
         raise OSError("disk full")

@@ -1,4 +1,4 @@
-"""Model choice per backend, and AI errors turned into something a marketing colleague can act on."""
+"""Model choice, and AI errors turned into something a marketing colleague can act on."""
 
 import sys
 from pathlib import Path
@@ -12,73 +12,31 @@ import llm  # noqa: E402
 LISTING = """openai/gpt-5.6-terra
 codemaker/GPT-6.1-Sol
 openai/gpt-6.1-sol
-anthropic/claude-sonnet-4
+vendor/other-model-4
 """
-
-
-def test_codemaker_defaults_to_the_gpt_models():
-    # summary (v1.2): Sonnet on Claude, the translate role's model on CodeMaker
-    assert llm.Settings(backend="codemaker").models == {"translate": "gpt-5.6-terra", "draft": "gpt-6.1-sol",
-                                                        "summary": "gpt-5.6-terra"}
-    assert llm.Settings(backend="claude").models == {"translate": "claude-sonnet-5-5", "draft": "claude-opus-5-5",
-                                                     "summary": "claude-sonnet-5-5"}
 
 
 def test_model_names_match_loosely_and_prefer_codemakers_own_provider():
     assert llm.match_models(LISTING, "gpt6.1 sol") == ["codemaker/GPT-6.1-Sol", "openai/gpt-6.1-sol"]
     assert llm.match_models(LISTING, "gpt-5.6-terra") == ["openai/gpt-5.6-terra"]
     assert llm.match_models(LISTING, "gpt-6.1") == []  # a prefix is a different model, never a match
-    assert llm.match_models(LISTING, "claude-opus-5-5") == []
-    noisy = "anthropic/gpt-56-terra\n- openai/gpt-5.6-terra\nUsage: x/gpt-5.6-terra"
+    assert llm.match_models(LISTING, "other-model") == []
+    noisy = "vendor/gpt-56-terra\n- openai/gpt-5.6-terra\nUsage: x/gpt-5.6-terra"
     assert llm.match_models(noisy, "gpt-5.6-terra") == []
 
 
 def test_ordinary_errors_are_not_mistaken_for_a_logout():
     for raw in ("dialog input was empty", "catalog in use", "at cli.js:401:12", "the model parameter is invalid"):
-        assert llm.explain(raw, "claude") == raw, raw
+        assert llm.explain(raw, "codemaker") == raw, raw
 
 
-def test_an_old_codemaker_is_not_told_to_run_claude_update():
+def test_an_old_codemaker_is_told_to_upgrade_it():
     msg = llm.explain("version 3.0 or newer is required", "codemaker")
-    assert "CodeMaker" in msg and "claude update" not in msg
-
-
-def test_logged_out_errors_say_how_to_log_in():
-    msg = llm.explain("Failed to authenticate. API Error: 401 OAuth access token is invalid.", "claude")
-    assert "claude" in msg and "/login" in msg and "401 OAuth" in msg
-    assert llm.unavailable(msg)
-    cm = llm.explain("Error: not logged in, run codemaker auth login", "codemaker")
-    assert "codemaker auth login" in cm and llm.unavailable(cm)
-
-
-def test_an_old_claude_code_is_told_to_update():
-    raw = ("API Error: 400 Claude Code 2.1.152 does not support this model; version 2.1.280 or newer is required. "
-           "Run 'claude update', or update the Claude desktop app, then try again.")
-    msg = llm.explain(raw, "claude")
-    assert msg.startswith("Claude Code 版本太旧") and "claude update" in msg
-    assert llm.unavailable(msg)
-
-
-def test_an_old_claude_code_counts_as_unavailable():
-    import pytest
-    with pytest.raises(llm.LLMUnavailable, match="版本太旧"):
-        llm._fail("Claude Code 2.1.152 does not support this model; version 2.1.280 or newer is required.", "claude")
-    with pytest.raises(llm.LLMError) as e:
-        llm._fail("AI 没有按格式返回结果", "claude")
-    assert not isinstance(e.value, llm.LLMUnavailable)
-
-
-def test_a_spend_limit_says_to_raise_it_or_wait():
-    # Claude Code on the owner's PC at 04:27 on 2026-10-28, while it drafted for the phone overnight
-    raw = ("You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage?from=cc_cli_limit_message"
-           " · your session limit resets 7:10am (Asia/Singapore)")
-    msg = llm.explain(raw, "claude")
-    assert msg.startswith("AI 账号的用量到上限了") and raw in msg and "/login" not in msg
-    assert llm.unavailable(msg)
+    assert "CodeMaker" in msg and "codemaker upgrade" in msg and llm.unavailable(msg)
 
 
 def test_other_errors_pass_through_unchanged():
-    assert llm.explain("AI 没有按格式返回结果", "claude") == "AI 没有按格式返回结果"
+    assert llm.explain("AI 没有按格式返回结果", "codemaker") == "AI 没有按格式返回结果"
     assert llm.explain("", "codemaker") == ""
 
 
@@ -113,7 +71,7 @@ def test_codemaker_runs_without_the_agent_flag_and_with_tools_off(tmp_path, monk
     schema = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
 
     async def call():
-        result = await llm._codemaker("cm.exe", "gpt-5.6-terra", "SYSTEM", "ping", schema, tmp_path, 30)
+        result = await llm._codemaker("cm.exe", "gpt-6.2-sol", "SYSTEM", "ping", schema, tmp_path, 30)
         # Nothing may be left running in the loop: asyncio.run cancelling a task that waits on a subprocess
         # hangs for good on Python 3.12 for Windows, which froze the installer's AI check.
         seen["left"] = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
@@ -160,61 +118,11 @@ def test_old_codemaker_crash_with_a_stack_trace_after_it_still_says_to_upgrade(t
     monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(llm, "codemaker_model_id", model_id)
     try:
-        asyncio.run(llm._codemaker("cm.exe", "gpt-5.6-terra", "S", "ping", {"type": "object"}, tmp_path, 30))
+        asyncio.run(llm._codemaker("cm.exe", "gpt-6.2-sol", "S", "ping", {"type": "object"}, tmp_path, 30))
     except llm.LLMError as e:
         assert "codemaker upgrade" in str(e)
     else:
         raise AssertionError("a crash must raise")
-
-
-def _fake_claude(monkeypatch, out: bytes):
-    class Proc:
-        returncode = 0
-
-        async def communicate(self, data):
-            return out, b""
-
-        def kill(self):
-            pass
-
-    async def fake_exec(*args, **kw):
-        return Proc()
-
-    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
-
-
-def test_every_call_is_timed_and_its_usage_line_says_how_long(tmp_path, monkeypatch):
-    """Phase 0 of v1.2: each AI call's duration goes to timing.jsonl (kind, backend and role only) and to its
-    llm_usage.jsonl line, so the drafting steps can be measured before and after."""
-    import asyncio
-    import json
-    import timing
-    monkeypatch.setattr(timing, "LOG", tmp_path / "timing.jsonl")
-    monkeypatch.setattr(llm, "USAGE_LOG", tmp_path / "llm_usage.jsonl")
-    answer = {"structured_output": {"ok": "secret text"}, "usage": {"input_tokens": 5, "output_tokens": 2}}
-    _fake_claude(monkeypatch, json.dumps(answer).encode())
-    settings = llm.Settings(backend="claude", claude_bin=__file__, workdir=tmp_path)
-    schema = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
-    asyncio.run(llm.complete(settings, "S", "mail text", schema, "draft", 30, kind="draft"))
-    [t] = [json.loads(x) for x in (tmp_path / "timing.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert t["kind"] == "llm" and t["name"] == "draft" and t["tag"] == "claude:draft" and t["ok"] is True
-    assert "secret" not in json.dumps(t) and "mail" not in json.dumps(t)
-    [u] = [json.loads(x) for x in (tmp_path / "llm_usage.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert isinstance(u["seconds"], float)
-
-
-def test_a_failed_call_is_timed_as_failed(tmp_path, monkeypatch):
-    import pytest
-    import asyncio
-    import json
-    import timing
-    monkeypatch.setattr(timing, "LOG", tmp_path / "timing.jsonl")
-    _fake_claude(monkeypatch, b"not json")
-    settings = llm.Settings(backend="claude", claude_bin=__file__, workdir=tmp_path)
-    with pytest.raises(llm.LLMError):
-        asyncio.run(llm.complete(settings, "S", "x", {"type": "object"}, "translate", 30, kind="translate"))
-    [t] = [json.loads(x) for x in (tmp_path / "timing.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert t["ok"] is False and t["tag"] == "claude:translate"
 
 
 def _recording_exec(monkeypatch, help_out: bytes, run_out: bytes, run_fail_with_variant: bytes | None = None):
@@ -247,30 +155,14 @@ def _recording_exec(monkeypatch, help_out: bytes, run_out: bytes, run_fail_with_
 
 
 SCHEMA_OK = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
-CLAUDE_OK = b'{"structured_output": {"ok": "ok"}}'
 CM_OK = b'{"type":"text","sessionID":"s1","part":{"text":"{\\"ok\\": \\"ok\\"}"}}\n'
-
-
-def test_claude_gets_effort_only_when_its_help_lists_it(tmp_path, monkeypatch):
-    import asyncio
-    seen = _recording_exec(monkeypatch, b"  --effort <level>  Effort level", CLAUDE_OK)
-    s = llm.Settings(backend="claude", claude_bin=__file__, workdir=tmp_path)
-    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "summary", 30, effort="medium"))
-    run = [a for a in seen if "--help" not in a][-1]
-    assert run[run.index("--effort") + 1] == "medium" and run[run.index("--model") + 1] == "claude-sonnet-5-5"
-    seen = _recording_exec(monkeypatch, b"usage: claude [options]", CLAUDE_OK)  # an older Claude Code
-    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "summary", 30, effort="medium"))
-    assert all("--effort" not in a for a in seen)
-    seen = _recording_exec(monkeypatch, b"--effort", CLAUDE_OK)
-    asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "draft", 30))  # no effort asked: no --help either
-    assert all("--help" not in a and "--effort" not in a for a in seen)
 
 
 def test_codemaker_gets_a_variant_only_when_run_help_lists_it(tmp_path, monkeypatch):
     import asyncio
     monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
-    monkeypatch.setattr(llm, "_codemaker_ids", {"gpt-5.6-terra": "codemaker/gpt-5.6-terra"})
-    s = llm.Settings(backend="codemaker", codemaker_bin=__file__, workdir=tmp_path)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"": "codemaker/gpt-6.2-sol"})
+    s = llm.Settings(backend="codemaker", bins={"codemaker": __file__}, workdir=tmp_path)
     seen = _recording_exec(monkeypatch, b"  --variant  model variant", CM_OK)
     assert asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low")) == {"ok": "ok"}
     run = [a for a in seen if a[1:2] == ["run"] and "--help" not in a][-1]
@@ -283,8 +175,8 @@ def test_codemaker_gets_a_variant_only_when_run_help_lists_it(tmp_path, monkeypa
 def test_a_codemaker_model_without_that_variant_runs_again_without_it(tmp_path, monkeypatch):
     import asyncio
     monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
-    monkeypatch.setattr(llm, "_codemaker_ids", {"gpt-5.6-terra": "codemaker/gpt-5.6-terra"})
-    s = llm.Settings(backend="codemaker", codemaker_bin=__file__, workdir=tmp_path)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"": "codemaker/gpt-6.2-sol"})
+    s = llm.Settings(backend="codemaker", bins={"codemaker": __file__}, workdir=tmp_path)
     refusal = b'{"type":"error","error":{"message":"variant low is not available for this model"}}\n'
     seen = _recording_exec(monkeypatch, b"--variant", CM_OK, run_fail_with_variant=refusal)
     assert asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low")) == {"ok": "ok"}
@@ -292,14 +184,6 @@ def test_a_codemaker_model_without_that_variant_runs_again_without_it(tmp_path, 
     assert ["--variant" in a for a in runs] == [True, False]
     asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low"))
     assert "--variant" not in [a for a in seen if a[1:2] == ["run"] and "--help" not in a][-1]
-
-
-def test_the_summary_role_needs_no_entry_in_an_older_settings_file():
-    old = {"translate": "claude-sonnet-5-5", "draft": "claude-opus-5-5"}
-    assert llm.Settings(backend="claude", models=old).models["summary"] == "claude-sonnet-5-5"
-    cm = llm.Settings(backend="codemaker", models={"translate": "my-fast-model"})
-    assert cm.models["summary"] == "my-fast-model"  # CodeMaker: the translate role's model
-    assert llm.ROLES == ("translate", "draft")  # what the installer's AI check tries is unchanged
 
 
 def test_a_failed_help_probe_is_asked_again_and_simultaneous_calls_share_one(tmp_path, monkeypatch):
@@ -327,10 +211,10 @@ def test_a_failed_help_probe_is_asked_again_and_simultaneous_calls_share_one(tmp
     monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(llm, "_help", {})
     monkeypatch.setattr(llm, "_help_locks", {})
-    assert asyncio.run(llm.help_text("claude")) == ""  # failed: not remembered
+    assert asyncio.run(llm.help_text("cli")) == ""  # failed: not remembered
 
     async def both():
-        return await asyncio.gather(llm.help_text("claude"), llm.help_text("claude"))
+        return await asyncio.gather(llm.help_text("cli"), llm.help_text("cli"))
     assert asyncio.run(both()) == ["--effort", "--effort"]
     assert len(probes) == 2
 
@@ -340,11 +224,98 @@ def test_a_codemaker_error_that_has_nothing_to_do_with_the_variant_still_comes_t
     and the variant is not turned off for it."""
     import asyncio
     monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
-    monkeypatch.setattr(llm, "_codemaker_ids", {"gpt-5.6-terra": "codemaker/gpt-5.6-terra"})
-    s = llm.Settings(backend="codemaker", codemaker_bin=__file__, workdir=tmp_path)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"": "codemaker/gpt-6.2-sol"})
+    s = llm.Settings(backend="codemaker", bins={"codemaker": __file__}, workdir=tmp_path)
     logout = b'{"type":"error","error":{"message":"not logged in, run codemaker auth login"}}\n'
     seen = _recording_exec(monkeypatch, b"--variant", logout)
     with pytest.raises(llm.LLMUnavailable):
         asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30, effort="low"))
     runs = [a for a in seen if a[1:2] == ["run"] and "--help" not in a]
     assert ["--variant" in a for a in runs] == [True, False] and not llm._no_variant
+
+
+def test_one_model_does_every_job_and_old_per_role_models_are_ignored():
+    """1.3: translation and drafting use the same model; a pinned per-role model of an older settings.json (the
+    installer pinned gpt-5.6-terra, which CodeMaker retired) no longer counts."""
+    s = llm.Settings(backend="codemaker", models={"translate": "gpt-5.6-terra", "draft": "gpt-6.1-sol"})
+    assert s.model == "" and set(s.models.values()) == {""}
+    assert set(s.models) == set(llm.ALL_ROLES) and "ask" in llm.ALL_ROLES
+    assert llm.Settings(backend="codemaker", model="gpt-6.2-sol").models["translate"] == "gpt-6.2-sol"
+    assert llm.ROLES == ("translate", "draft")  # what the installer's AI check tries is unchanged
+
+
+def test_the_newest_sol_model_is_picked():
+    listing = ("vendor-x/gpt-6.1-terra\nopenai/gpt-6.2-sol\ncodemaker/gpt-6.2-sol\ncodemaker/gpt-6.10-sol\n"
+               "codemaker/gpt-5.9-sol\nvendor/deepseek-flash\n")
+    assert llm.newest_sol(listing) == "codemaker/gpt-6.10-sol"
+    assert llm.newest_sol("openai/gpt-6.2-sol\ncodemaker/gpt-6.2-sol\n") == "codemaker/gpt-6.2-sol"
+    assert llm.newest_sol("vendor/deepseek-flash\n") is None
+
+
+def _models_exec(monkeypatch, listing: bytes, calls: list):
+    class Proc:
+        returncode = 0
+
+        async def communicate(self, data):
+            return listing, b""
+
+        def kill(self):
+            pass
+
+    async def fake_exec(*args, **kw):
+        calls.append(list(args))
+        return Proc()
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(llm, "_codemaker_ids", {})
+
+
+def test_a_retired_or_missing_model_falls_back_instead_of_failing():
+    """A named model that CodeMaker no longer lists is not an error: the newest sol model answers instead, and with
+    no sol model at all the call goes without -m (CodeMaker's own default)."""
+    import asyncio
+    mp = pytest.MonkeyPatch()
+    try:
+        calls = []
+        _models_exec(mp, b"codemaker/gpt-6.1-terra\ncodemaker/gpt-6.2-sol\n", calls)
+        assert asyncio.run(llm.codemaker_model_id("cm", "gpt-5.6-terra")) == "codemaker/gpt-6.2-sol"
+        assert asyncio.run(llm.codemaker_model_id("cm", "")) == "codemaker/gpt-6.2-sol"
+        assert asyncio.run(llm.codemaker_model_id("cm", "gpt-6.1-terra")) == "codemaker/gpt-6.1-terra"
+        assert asyncio.run(llm.codemaker_model_id("cm", "")) == "codemaker/gpt-6.2-sol" and len(calls) == 3  # cached
+        _models_exec(mp, b"codemaker/deepseek-flash\n", calls)
+        assert asyncio.run(llm.codemaker_model_id("cm", "")) == ""
+        _models_exec(mp, b"", calls)  # an empty listing (a network hiccup) is used once and never remembered
+        assert asyncio.run(llm.codemaker_model_id("cm", "")) == "" and llm._codemaker_ids == {}
+    finally:
+        mp.undo()
+
+
+def test_no_model_flag_when_codemaker_lists_no_sol_model(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"": ""})
+    s = llm.Settings(backend="codemaker", bins={"codemaker": __file__}, workdir=tmp_path)
+    seen = _recording_exec(monkeypatch, b"", CM_OK)
+    assert asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "ask", 30)) == {"ok": "ok"}
+    run = [a for a in seen if a[1:2] == ["run"]][-1]
+    assert "-m" not in run
+
+
+def test_a_failed_call_looks_the_model_up_again(tmp_path, monkeypatch):
+    """The model that answered yesterday may be retired today: after a failed call the next one asks
+    `codemaker models` again instead of keeping the old id until a restart."""
+    import asyncio
+    monkeypatch.setattr(llm.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "_codemaker_ids", {"": "codemaker/gpt-6.1-sol"})
+    s = llm.Settings(backend="codemaker", bins={"codemaker": __file__}, workdir=tmp_path)
+    _recording_exec(monkeypatch, b"", b"")  # no text at all: what a retired model gave
+    with pytest.raises(llm.LLMError, match="没有返回内容"):
+        asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30))
+    assert llm._codemaker_ids == {}
+
+
+def test_an_unknown_backend_in_settings_is_reported_not_a_crash(tmp_path):
+    import asyncio
+    s = llm.Settings(backend="no-such-backend", workdir=tmp_path)
+    assert s.backend == "codemaker" and s.unknown == "no-such-backend"
+    with pytest.raises(llm.LLMUnavailable, match="no-such-backend"):
+        asyncio.run(llm.complete(s, "S", "x", SCHEMA_OK, "translate", 30))

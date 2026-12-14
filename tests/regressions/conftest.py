@@ -55,8 +55,8 @@ def ai_check(tmp_path):
     def run(mode, exe, timeout):
         import time
         env = {k: v for k, v in os.environ.items()
-               if k not in ("KOL_LLM_BACKEND", "KOL_TRANSLATE_MODEL", "KOL_DRAFT_MODEL", "KOL_CLAUDE_BIN")}
-        env["KOL_CODEMAKER_BIN"] = str(exe)
+               if k not in ("KOL_LLM_BACKEND", "KOL_LLM_MODEL", "KOL_AI_BIN")}
+        env["KOL_AI_BIN"] = env["KOL_CODEMAKER_BIN"] = str(exe)  # what newer and older llm.py read
         env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(tmp_path)  # the check's work folder
         started = time.monotonic()
         try:

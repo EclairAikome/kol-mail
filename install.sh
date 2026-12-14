@@ -6,11 +6,12 @@
 #       --repo <owner>/kol-mail --feedback <反馈地址> \
 #       --google-client-id <OAuth 客户端 ID> --google-client-secret <客户端密钥>
 # 带了 Google 客户端参数，才会问要不要接 KOL 总表（Mac 上总表是一张 Google 表格），同事也才能在页面的
-# 设置 → KOL 总表 里连自己已有的 Google 表格。
+# 设置 → KOL 总表 里连自己已有的 Google 表格。客户端 ID 写进设置；客户端密钥和反馈地址（--feedback）由程序自带的
+# secretstore.py 存进 Mac 的钥匙串，不写进任何文件。
 # 邮箱不在这里配：装好后在网页登录页填完整的邮箱地址和密码，收发信服务器由程序按地址自己找（mailfind.py）。
 # 团队想预设公司邮箱时可以带 --domain、--imap-host、--smtp-host、--company，都不带也能用。
 #
-# 做的事：找到或安装 Python，下载最新版 KOL Mail，装依赖，配置 AI（Claude Code 或 CodeMaker），注册开机自动启动的
+# 做的事：找到或安装 Python，下载最新版 KOL Mail，装依赖，连接 AI（CodeMaker），注册开机自动启动的
 # 后台服务（launchd），在“应用程序”里放一个“KOL Mail”。邮箱在装好后打开的网页登录页里登录。重复运行是安全的，
 # 已有的设置会保留。邮箱密码只在登录页或邮件组件自己的提示里输入，这个脚本看不到也不保存，密码存进 Mac 的钥匙串。
 
@@ -20,7 +21,7 @@ REPO=""; FEEDBACK=""; IMAP_HOST=""; SMTP_HOST=""; PIP_INDEX=""; MIRROR=""; SOURC
 DOMAIN=""
 DIR="$HOME/Library/Application Support/kol-mail"
 # 维护者测试用（云主机上无人值守安装）：不提问，用下面的参数和默认值
-YES=0; ASK_EMAIL=""; ASK_NAME=""; ASK_COMPANY=""; ASK_BACKEND=""; PASSWORD_STDIN=0; NO_OPEN=0
+YES=0; ASK_EMAIL=""; ASK_NAME=""; ASK_COMPANY=""; PASSWORD_STDIN=0; NO_OPEN=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -39,7 +40,7 @@ while [ $# -gt 0 ]; do
         --email) ASK_EMAIL="$2"; shift 2 ;;
         --name) ASK_NAME="$2"; shift 2 ;;
         --company) ASK_COMPANY="$2"; shift 2 ;;
-        --backend) ASK_BACKEND="$2"; shift 2 ;;
+        --backend) shift 2 ;;               # 旧命令里的选项：AI 现在只有 CodeMaker，不用选
         --password-stdin) PASSWORD_STDIN=1; shift ;;
         --no-open) NO_OPEN=1; shift ;;
         *) echo "不认识的参数：$1" >&2; exit 2 ;;
@@ -67,16 +68,14 @@ warn() { printf '\033[33m%s\033[0m\n' "$*"; note "$*"; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; LAST_ERR="$*"; exit 1; }
 
 # 出了问题自动发到维护者的 POPO 反馈群（和页面上“反馈”按钮同一个机器人，消息里必须有 KOL Mail 这个关键词）：
-# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 --feedback，重装时也读旧设置里的，都没有就用版本自带的
-# （feedback_address.json，发版时写进去）。发不出去不影响安装。CI（GitHub Actions 等）上的安装是测试，不发。
+# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 --feedback；没带时用旧安装的设置里还留着的（程序还没把它挪进
+# 钥匙串的老安装），都没有就不发。发不出去不影响安装。CI（GitHub Actions 等）上的安装是测试，不发。
 report_problem() {  # report_problem "哪里" "错误"
     local url="$FEEDBACK" py="" text body version="${TAG:-?}" err="$2"
     [ "${GITHUB_ACTIONS:-}" = "true" ] && return 0
     case "$(printf '%s' "${CI:-}" | tr '[:upper:]' '[:lower:]')" in 1|true|yes) return 0 ;; esac
     [ "${#err}" -gt 1500 ] && err="${err:0:1500}…"  # pip or a mail test can say a lot; the robot cuts long messages
     [ -z "$url" ] && [ -x "${PY:-}" ] && [ -f "${SETTINGS:-}" ] && url="$(old feedback.popo_webhook 2>/dev/null || true)"
-    [ -z "$url" ] && [ -f "$APP/feedback_address.json" ] \
-        && url="$(sed -n 's/.*"popo_webhook": *"\([^"]*\)".*/\1/p' "$APP/feedback_address.json" 2>/dev/null | head -n 1)"
     case "$url" in https://*|http://127.0.0.1:*) ;; *) return 0 ;; esac  # loopback: the tests' stand-in
     [ -n "${SRC:-}" ] && [ -f "$SRC/VERSION" ] && version="$(cat "$SRC/VERSION")"
     text="$(printf '【KOL Mail 自动报错 · %s】\n错误：%s\n卡在：%s\n环境：macOS %s (%s) · Python %s · AI %s · 邮箱 %s · %s\n最近输出：\n%s\n\n(版本 %s)' \
@@ -330,46 +329,30 @@ if [ -n "$REV" ] && { ! printf '%s\n' "$POLICY" | grep -Eq '^allowed_mutations=(
 fi
 
 # ---------------------------------------------------------------- 5. AI
-say "[5/8] 选择 AI…"
+say "[5/8] 连接 AI…"
+BACKEND=codemaker  # KOL Mail 只用 CodeMaker
+OLD_BACKEND="$(old llm.backend)"
+if [ -n "$OLD_BACKEND" ] && [ "$OLD_BACKEND" != "$BACKEND" ]; then
+    say "  KOL Mail 现在统一用 CodeMaker，你的 AI 设置会改成 CodeMaker。"
+fi
 # 后台服务拿不到终端里的 PATH，所以把找到的完整路径写进设置
 CM="$(command -v codemaker || true)"
 [ -z "$CM" ] && [ -x "$HOME/.codemaker/bin/codemaker" ] && CM="$HOME/.codemaker/bin/codemaker"
-CLAUDE="$(command -v claude || true)"
-if [ -z "$CLAUDE" ]; then
-    for c in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" /opt/homebrew/bin/claude /usr/local/bin/claude \
-             "$HOME/.npm-global/bin/claude"; do
-        if [ -x "$c" ]; then CLAUDE="$c"; break; fi
-    done
-fi
-FOUND=""
-[ -n "$CM" ] && FOUND="CodeMaker "
-[ -n "$CLAUDE" ] && FOUND="${FOUND}Claude Code"
-say "  检测到：${FOUND:-都没有}"
-DEFAULT_BACKEND="$(old llm.backend)"
-[ -z "$DEFAULT_BACKEND" ] && DEFAULT_BACKEND="$ASK_BACKEND"
-if [ -z "$DEFAULT_BACKEND" ]; then if [ -n "$CM" ]; then DEFAULT_BACKEND=codemaker; else DEFAULT_BACKEND=claude; fi; fi
-BACKEND=""
-while [ "$BACKEND" != "codemaker" ] && [ "$BACKEND" != "claude" ]; do
-    ask "用哪个 AI？输入 codemaker 或 claude" "$DEFAULT_BACKEND"
-    BACKEND="$(printf '%s' "$REPLY" | tr '[:upper:]' '[:lower:]')"
-    [ "$YES" = 1 ] && [ "$BACKEND" != "codemaker" ] && [ "$BACKEND" != "claude" ] && die "--backend 只能是 codemaker 或 claude"
-done
 AI_PROBLEM=""
-if [ "$BACKEND" = "codemaker" ]; then
-    if [ -z "$CM" ]; then AI_PROBLEM="没找到 CodeMaker 命令行"
-        warn "  没找到 CodeMaker 命令行。请先按公司指引安装 CodeMaker CLI，装好后重新运行本脚本，KOL Mail 才能用上它。"
-    elif ! QUOTA_OUT="$("$CM" quota 2>&1)"; then AI_PROBLEM="CodeMaker quota 失败（多半没登录）：$(printf '%s' "$QUOTA_OUT" | tail -n 3)"
-        warn "  CodeMaker 还没登录：请在新的终端窗口运行 codemaker auth login，登录后 KOL Mail 就能用。"; fi
-elif [ -z "$CLAUDE" ]; then AI_PROBLEM="没找到 Claude Code 命令行"
-    warn "  没找到 Claude Code 命令行（claude）。装好并登录一次后，重新运行本脚本。"
+if [ -z "$CM" ]; then AI_PROBLEM="没找到 CodeMaker 命令行"
+    warn "  没找到 CodeMaker 命令行。请先按公司指引安装 CodeMaker CLI，装好后重新运行本脚本，KOL Mail 才能用上它。"
+elif ! QUOTA_OUT="$("$CM" quota 2>&1)"; then AI_PROBLEM="CodeMaker quota 失败（多半没登录）：$(printf '%s' "$QUOTA_OUT" | tail -n 3)"
+    warn "  CodeMaker 还没登录：请在新的终端窗口运行 codemaker auth login，登录后 KOL Mail 就能用。"
+else
+    say "  检测到 CodeMaker：$CM"
 fi
 [ -z "$AI_PROBLEM" ] || report_problem "安装：AI 用不了" "$AI_PROBLEM"
 
 # ---------------------------------------------------------------- 6. 你的设置（只写安装器负责的键，其余保持原样）
 say "[6/8] 写设置…"
 export KM_ACCOUNT="$ACCOUNT" KM_EMAIL="$EMAIL" KM_MCP="$MCP" KM_BACKEND="$BACKEND" KM_NAME="$FULLNAME"
-export KM_CLAUDE="$CLAUDE" KM_CM="$CM" KM_REPO="$REPO" KM_MIRROR="$MIRROR" KM_FEEDBACK="$FEEDBACK"
-export KM_DOMAIN="$DOMAIN" KM_IMAP="$PRESET_IMAP" KM_SMTP="$PRESET_SMTP" KM_GCLIENT_ID="$GCLIENT_ID" KM_GCLIENT_SECRET="$GCLIENT_SECRET"
+export KM_CM="$CM" KM_REPO="$REPO" KM_MIRROR="$MIRROR"
+export KM_DOMAIN="$DOMAIN" KM_IMAP="$PRESET_IMAP" KM_SMTP="$PRESET_SMTP" KM_GCLIENT_ID="$GCLIENT_ID"
 export KM_TITLE="" KM_COMPANY="" KM_EXTRA="" KM_SITE="" KM_PLAYBOOK="" KM_KNOWLEDGE="" KM_RECORD="" KM_COMPANY_ONLY=""
 # web login: no signature questions here, but the drafts still need the company's name (as -Company on Windows)
 [ "$WEB_LOGIN" = 1 ] && [ -z "$(old identity.company)" ] && KM_COMPANY_ONLY="$ASK_COMPANY"
@@ -404,6 +387,16 @@ fi
 # KOL 总表：Mac 上是同事自己云端硬盘里的一张 Google 表格，KOL Mail 只能碰它自己建的这张
 KM_SHEET=""
 GSHEET="$APP/sheet/gsheet.py"
+save_secret() {  # save_secret <name> <value>：存好了返回 0；没存进去返回 1，原因打印出来
+    [ -f "$APP/secretstore.py" ] || { printf '%s' "这个版本的 KOL Mail 没有 secretstore.py"; return 1; }
+    local out
+    out="$(printf '%s\n' "$2" | (cd "$APP" && "$PY" -I "$APP/secretstore.py" set "$1") 2>&1)" || { printf '%s' "$out"; return 1; }
+}
+# the client secret goes into the keychain before any Google sign-in below, which reads it from there
+if [ -n "$GCLIENT_SECRET" ]; then
+    WHY="$(save_secret google_client_secret "$GCLIENT_SECRET")" ||
+        warn "  Google 客户端密钥没能存进钥匙串（$WHY），暂时连不了 Google 表格。重新运行本脚本可以再存一次。"
+fi
 CURRENT_SHEET="$(old paths.sheet_workbook)"
 case "$CURRENT_SHEET" in
     gsheet:*)
@@ -413,7 +406,7 @@ case "$CURRENT_SHEET" in
                 ask "要重新授权 Google 表格吗？输入 y 重新授权，直接回车跳过" ""
                 case "$REPLY" in
                     y|Y|yes)
-                        "$PY" -I "$GSHEET" auth --state "$DATA/sheet" --client-id "$GCLIENT_ID" --client-secret "$GCLIENT_SECRET" &&
+                        "$PY" -I "$GSHEET" auth --state "$DATA/sheet" --client-id "$GCLIENT_ID" &&
                             "$PY" -I "$GSHEET" check --state "$DATA/sheet" --id "${CURRENT_SHEET#gsheet:}" >/dev/null 2>&1 &&
                             say "  Google 总表又能用了" || warn "  还是不行，把上面的提示截图发给维护者。" ;;
                 esac
@@ -425,7 +418,7 @@ case "$CURRENT_SHEET" in
             case "$REPLY" in
                 y|Y|yes)
                     mkdir -p "$DATA/sheet"
-                    if "$PY" -I "$GSHEET" auth --state "$DATA/sheet" --client-id "$GCLIENT_ID" --client-secret "$GCLIENT_SECRET" &&
+                    if "$PY" -I "$GSHEET" auth --state "$DATA/sheet" --client-id "$GCLIENT_ID" &&
                        SHEET_OUT="$("$PY" -I "$GSHEET" create --state "$DATA/sheet")"; then
                         KM_SHEET="gsheet:$(printf '%s\n' "$SHEET_OUT" | tail -n 1)"
                         say "  $(printf '%s\n' "$SHEET_OUT" | head -n 1)"
@@ -493,11 +486,9 @@ answers = {
     "mail": mail,
     "llm": {"backend": e("KM_BACKEND")},
     "identity": {"name": e("KM_NAME")} if e("KM_NAME") else {},
-    "paths": {}, "update": {}, "feedback": {},
+    "paths": {}, "update": {},
 }
-if e("KM_CLAUDE"):
-    answers["llm"]["claude_bin"] = e("KM_CLAUDE")
-if e("KM_CM"):
+if e("KM_CM"):  # the model is llm.py's choice (an llm.model already in the settings stays)
     answers["llm"]["codemaker_bin"] = e("KM_CM")
 if e("KM_COMPANY_ONLY"):
     answers["identity"]["company"] = e("KM_COMPANY_ONLY")
@@ -518,15 +509,35 @@ if e("KM_REPO"):
     answers["update"]["repo"] = e("KM_REPO")
 if e("KM_MIRROR"):
     answers["update"]["mirror"] = e("KM_MIRROR")
-if e("KM_FEEDBACK"):
-    answers["feedback"]["popo_webhook"] = e("KM_FEEDBACK")
-if e("KM_GCLIENT_ID"):  # the page's Google sign-in for a colleague's own Google sheet
-    answers["google"] = {"client_id": e("KM_GCLIENT_ID"), "client_secret": e("KM_GCLIENT_SECRET")}
+if e("KM_GCLIENT_ID"):  # the page's Google sign-in for a colleague's own Google sheet; its secret goes to the Keychain
+    answers["google"] = {"client_id": e("KM_GCLIENT_ID")}
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     json.dump(answers, f, ensure_ascii=False)
 PYEOF
 "$PY" -I "$APP/tools/merge_settings.py" "$SETTINGS" "$ANSWERS" || die "写设置失败"
+"$PY" -I - "$SETTINGS" <<'PYEOF' || die "写设置失败"
+import json, os, sys
+from pathlib import Path
+
+# llm.models (a model per role) and the command line of any other AI backend are no longer used: drop them
+p = Path(sys.argv[1])
+s = json.loads(p.read_text(encoding="utf-8-sig"))
+llm = s.get("llm")
+gone = [k for k in llm if k == "models" or (k.endswith("_bin") and k != "codemaker_bin")] if isinstance(llm, dict) else []
+if gone:
+    for k in gone:
+        del llm[k]
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+PYEOF
 chmod 600 "$SETTINGS"
+# 反馈地址和 Google 客户端密钥不写进任何文件，由程序自带的 secretstore.py 存进钥匙串（值走标准输入，不进命令行）。
+# 数据目录用默认的 app/data，和后台服务一样，所以不设 KOL_MAIL_DATA。存不进去就先不用，安装照常继续。
+if [ -n "$FEEDBACK" ]; then
+    WHY="$(save_secret feedback_webhook "$FEEDBACK")" ||
+        warn "  反馈地址没能存进钥匙串（$WHY），自动报错先不发。重新运行本脚本可以再存一次。"
+fi
 [ -f "$DATA/autoreply.json" ] || cp "$APP/autoreply.example.json" "$DATA/autoreply.json"
 # 装好算有人在用：头两周出问题照样报，打开页面之前就崩也能报上来；CI 上装的标成 CI 的，永远不报（autoreport.installed）
 "$PY" -I "$APP/autoreport.py" installed "$APP" || true
@@ -535,7 +546,7 @@ chmod 600 "$SETTINGS"
 say "[7/8] 注册开机自动启动…"
 # launchd 给的 PATH 只有系统目录。AI 命令行可能是 node 脚本，把 node 和它们所在的目录也加进去。
 SVC_PATH="$HOME/.local/bin:$HOME/.codemaker/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-for tool in "$(command -v node || true)" "$CLAUDE" "$CM"; do
+for tool in "$(command -v node || true)" "$CM"; do
     [ -z "$tool" ] && continue
     case ":$SVC_PATH:" in *":$(dirname "$tool"):"*) ;; *) SVC_PATH="$(dirname "$tool"):$SVC_PATH" ;; esac
 done

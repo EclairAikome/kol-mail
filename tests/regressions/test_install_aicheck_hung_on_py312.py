@@ -20,14 +20,16 @@ def test_the_smoke_check_finishes_and_deletes_the_session(ai_check, fake_codemak
     assert code == 0 and answer is not None and answer["errors"] == [], out
     assert took < 60, f"the smoke check took {took:.0f} s"
     made = calls(log)
-    assert sum(c[:1] == ["run"] for c in made) == 2  # one call per role: translate, draft
-    # the clean-up is a detached process: give the two of them a moment to log themselves
+    runs = [c for c in made if c[:1] == ["run"]]
+    assert len(runs) == 1  # one model does every job now: one call
+    assert runs[0][runs[0].index("-m") + 1] == "codemaker/gpt-6.2-sol"  # llm.py's choice: the newest sol model
+    # the clean-up is a detached process: give it a moment to log itself
     import time
     for _ in range(50):
-        if sum(c[:2] == ["session", "delete"] for c in calls(log)) == 2:
+        if sum(c[:2] == ["session", "delete"] for c in calls(log)) == 1:
             break
         time.sleep(0.2)
-    assert [c for c in calls(log) if c[:2] == ["session", "delete"]] == [["session", "delete", "ses_fake1"]] * 2
+    assert [c for c in calls(log) if c[:2] == ["session", "delete"]] == [["session", "delete", "ses_fake1"]]
 
 
 def test_a_codemaker_call_leaves_nothing_running_in_the_event_loop(fake_codemaker, tmp_path):
@@ -35,7 +37,7 @@ def test_a_codemaker_call_leaves_nothing_running_in_the_event_loop(fake_codemake
     left = {}
 
     async def call():
-        result = await llm._codemaker(str(exe), "gpt-5.6-terra", "SYSTEM", "ping",
+        result = await llm._codemaker(str(exe), "gpt-6.1-terra", "SYSTEM", "ping",
                                       {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]},
                                       tmp_path, 60)
         left["tasks"] = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]

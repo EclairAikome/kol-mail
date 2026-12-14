@@ -3,9 +3,9 @@ so Windows and the Mac work the same.
 
 The settings keep `google:<spreadsheetId>` (`gsheet:<id>` is something else: kol.py's fixed-layout sheet on the Mac,
 sheet/gsheet.py). Each colleague authorises KOL Mail once from the settings page with the `spreadsheets` scope, which
-reaches the sheets they already have (drive.file only reaches sheets KOL Mail created). The token is
-google-sheets-token.json in the token folder, separate from kol.py's google-token.json; refreshing it and the browser
-sign-in are gsheet.py's.
+reaches the sheets they already have (drive.file only reaches sheets KOL Mail created). The token is kept in the
+system's credential store (SECRET; google-sheets-token.json in the token folder before 1.3), separate from kol.py's
+google-token.json; refreshing it and the browser sign-in are gsheet.py's.
 
 One sync reads the mapped tab, collects its writes and sends them at save(): new rows, copied formats and every text
 cell in one batchUpdate (text as a stringValue, which Google never reads as a formula), then the dates in one
@@ -36,7 +36,8 @@ except ImportError:
 
 PREFIX = "google:"
 SCOPE = "https://www.googleapis.com/auth/spreadsheets"
-TOKEN_FILE = "google-sheets-token.json"
+TOKEN_FILE = "google-sheets-token.json"  # before 1.3; read only until config.migrate_secrets moved it
+SECRET = "google_sheets_token"  # its name in the system's credential store (secretstore.py)
 REAUTH = "请在 设置 → KOL 总表 里重新授权 Google"
 SHEET_ID = re.compile(r"^[A-Za-z0-9_-]{20,128}$")
 LINK_PATH = re.compile(r"^/spreadsheets(?:/u/\d+)?/d/([A-Za-z0-9_-]+)")
@@ -88,7 +89,7 @@ def spreadsheet_id_from_link(link: str) -> str:
 # ---------------------------------------------------------------- authorisation (settings page)
 
 def credentials(token_dir, unavailable=gsheet.GSheetError) -> gsheet.Credentials:
-    return gsheet.Credentials(Path(token_dir), unavailable, token_file=TOKEN_FILE, reauth=REAUTH)
+    return gsheet.Credentials(Path(token_dir), unavailable, token_file=TOKEN_FILE, reauth=REAUTH, secret=SECRET)
 
 
 def authorize(token_dir, client_id: str, client_secret: str, open_browser: bool = True, timeout: float = 600,
@@ -98,12 +99,12 @@ def authorize(token_dir, client_id: str, client_secret: str, open_browser: bool 
     (with open_browser=False). Raises AuthError when the colleague declined, time ran out, or the permission to edit
     sheets was left unticked (a token that worked before is then kept)."""
     try:
-        before = (Path(token_dir) / TOKEN_FILE).read_bytes()
+        before = credentials(token_dir).read_text()
     except OSError:
         before = None
     try:
         gsheet.authorize(Path(token_dir), client_id, client_secret, open_browser=open_browser, timeout=timeout,
-                         token_file=TOKEN_FILE, scope=SCOPE, on_url=on_url,
+                         token_file=TOKEN_FILE, scope=SCOPE, on_url=on_url, secret=SECRET,
                          done_page="授权完成，可以关掉这个页面，回到 KOL Mail。",
                          failed_page="没有完成授权：回到 KOL Mail 的 设置 → KOL 总表 里再点一次授权即可。")
     except SystemExit as e:  # gsheet.py's installer wording ends the process; here it must not end the app

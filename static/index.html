@@ -107,6 +107,16 @@
   .summary .now { margin: 6px 0; } .summary ul { margin: 4px 0 4px 18px; padding: 0; }
   .summary li .d { color: var(--muted); font-size: 12px; margin-left: 4px; }
   .summary details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+  .ask { margin: -4px 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  .ask .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .ask .head b { font-size: 13px; } .ask .note { font-size: 12px; }
+  .ask .log { max-height: 360px; overflow-y: auto; margin: 6px 0; }
+  .ask .q { margin: 8px 0 2px; font-weight: 600; white-space: pre-wrap; }
+  .ask .a { margin: 0 0 6px; white-space: pre-wrap; }
+  .ask .a.err { color: var(--danger, #c0392b); }
+  .ask .a .d { color: var(--muted); font-size: 12px; margin-left: 4px; }
+  .ask form { display: flex; gap: 8px; align-items: flex-end; }
+  .ask textarea { flex: 1; min-height: 38px; resize: vertical; font: inherit; }
   .row.unread { background: var(--row-unread); }
   .row.unread .from, .row.unread .subj { font-weight: 700; }
   .row.unread .from::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 6px; vertical-align: 1px; }
@@ -699,6 +709,7 @@ try {
   </section>
   <section id="setupChat" class="chat-setup" role="tabpanel" aria-labelledby="tabChat" hidden>
   <p class="note">Telegram 和 Discord 上的 KOL 私信接进 KOL Mail 以后，在页头“私信”里看中文、按手册起草，关联了总表的会话每条消息都会记进总表。</p>
+  <p class="note" id="chatDataNote">数据去向：这两项默认不开。接入 Telegram 后，KOL Mail 用你自己的 Telegram 账号收发私信，消息经过 Telegram 的服务器；Discord 私信由你装的浏览器扩展从 Discord 网页读给本机的 KOL Mail。私信会交给 AI 翻译和起草，并保存在这台电脑上，登录凭据存在系统的凭据管理器里。</p>
   <section><div id="tgSetup"></div></section>
   <section><div id="dcSetup"></div></section>
   </section>
@@ -909,6 +920,7 @@ try {
   </div>
   <div class="meta" data-f="threadmeta"></div>
   <div class="summary" data-f="summary" hidden></div>
+  <div class="ask" data-f="ask" hidden></div>
   <div class="channels" data-f="channels"></div>
   <div data-f="msgs"></div>
   <div class="reply" data-f="replybox">
@@ -1060,9 +1072,9 @@ async function loadStatus() {
     }
     const el = $("#status");
     const parts = [];
-    if (!s.claude_bin) parts.push("找不到 " + (s.ai_backend || "AI") + " 命令行");
-    if (s.claude_error) parts.push("AI 出错：" + s.claude_error);
-    $("#aiCheckBtn").hidden = !(s.claude_error || !s.claude_bin);
+    if (!s.ai_bin) parts.push("找不到 " + (s.ai_backend || "AI") + " 命令行");
+    if (s.ai_error) parts.push("AI 出错：" + s.ai_error);
+    $("#aiCheckBtn").hidden = !(s.ai_error || !s.ai_bin);
     const sb = $("#setupBtn"), needMap = !!(s.sheet && s.sheet.needs_map);
     sb.classList.toggle("human", !!s.setup_needed || needMap);
     sb.title = s.setup_needed ? "签名和谈判方式还没填完，点这里填"
@@ -1965,7 +1977,7 @@ function renderTranslation(root, t, own) {
     return false;
   }
   lang.textContent = t.language || "";
-  if (t.status === "pending") { zh.className = "note"; zh.textContent = "Claude Code 正在翻译，通常十几秒到一分钟…"; return true; }
+  if (t.status === "pending") { zh.className = "note"; zh.textContent = "AI 正在翻译，通常十几秒到一分钟…"; return true; }
   if (t.status === "failed") { zh.className = "note err"; zh.textContent = "翻译失败：" + (t.error || "未知原因"); return false; }
   if (t.status === "skipped") { zh.className = "note"; zh.textContent = "原文是中文，无需翻译。"; return false; }
   zs.textContent = t.subject_zh || ""; zh.textContent = t.body_zh || ""; return false;
@@ -2064,6 +2076,7 @@ async function openMessage(id, rowEl, mailbox) {
 function showSummary(ctx, sm) {
   const box = field(ctx.view, "summary");
   clearTimeout(ctx.summaryTimer);
+  showAsk(ctx, sm);
   if (!sm) { box.hidden = true; return; }
   box.hidden = false; box.textContent = "";
   const add = (parent, tag, text, cls) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; parent.append(n); return n; };
@@ -2097,6 +2110,51 @@ function showSummary(ctx, sm) {
       try { showSummary(ctx, (await api("/api/summary?person=" + encodeURIComponent(sm.person))).summary); } catch (e) { /* next open */ }
     }, 10000);
   } else ctx.summarySince = null;
+}
+
+// v1.3: questions about this exchange, under the summary. The AI reads only this person's mails (the texts on this
+// computer) and this sitting's earlier questions; the chat lives in this view only and is gone when it closes.
+function showAsk(ctx, sm) {
+  const box = field(ctx.view, "ask");
+  if (!sm) { box.hidden = true; return; }
+  box.hidden = false;
+  if (ctx.askFor === sm.person) return;  // built once per person: the summary's refreshes leave the chat alone
+  ctx.askFor = sm.person; ctx.askLog = []; box.textContent = "";
+  const add = (parent, tag, text, cls) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; parent.append(n); return n; };
+  const head = add(box, "div", "", "head");
+  add(head, "b", "问 AI");
+  add(head, "span", `只读和 ${sm.person} 的往来邮件来回答，以原邮件为准；关掉这个会话后问答不保留`, "note");
+  const log = add(box, "div", "", "log");
+  const form = add(box, "form");
+  const q = add(form, "textarea"); q.rows = 2; q.maxLength = 1000;
+  q.placeholder = "比如：最后谈定的固定费用是多少？什么时候付款？（Enter 发送，Shift+Enter 换行）";
+  const go = add(form, "button", "问", "act primary"); go.type = "submit";
+  const person = sm.person;
+  // preventDefault right here: safe() runs the handler a microtask later, too late to stop the form navigating
+  form.onsubmit = (ev) => { ev.preventDefault(); ask(); };
+  const ask = safe(async () => {
+    const question = q.value.trim();
+    if (!question || go.disabled) return;
+    add(log, "div", question, "q");
+    const a = add(log, "div", "AI 正在读往来邮件…", "a note");
+    log.scrollTop = log.scrollHeight;
+    q.value = ""; go.disabled = true;
+    try {
+      const r = await post("/api/summary/ask", { person, question, history: ctx.askLog.slice(-6) });
+      a.className = "a"; a.textContent = r.answer_zh || "（AI 没有给出回答）";
+      if ((r.dates || []).length) add(a, "span", "出自 " + r.dates.join("、") + " 的邮件", "d");
+      if (r.left_out) add(a, "span", `（往来太长，只读了最近 ${r.mails} 封）`, "d");
+      ctx.askLog.push({ q: question, a: r.answer_zh || "" });
+    } catch (e) {
+      a.className = "a err"; a.textContent = "没问成：" + e.message;
+      if (!q.value) q.value = question;
+    } finally {
+      go.disabled = false; log.scrollTop = log.scrollHeight;
+    }
+  });
+  q.onkeydown = (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); }
+  };
 }
 
 // A long conversation shows its latest FOLD_KEEP mails as rows and folds the earlier ones into one block that says
@@ -2346,7 +2404,9 @@ function markTarget(ctx) {
 }
 
 function replyRcpt(ctx) {
-  return { to: field(ctx.view, "rto").value, cc: field(ctx.view, "rcc").value };
+  // a new mail's box has cto/ccc instead: it answers no message, so it has no reply recipients
+  const to = field(ctx.view, "rto"), cc = field(ctx.view, "rcc");
+  return to && cc ? { to: to.value, cc: cc.value } : {};
 }
 
 function startPoll(ctx) {
@@ -2496,7 +2556,8 @@ async function draft(ctx, opts) {
                      feedback_history: opts.feedback ? ctx.feedbackLog || [] : [] };
     const asked = ctx.compose ? composeFields(ctx) : null;
     const target = targetKey(ctx);
-    const where = { ...replyRcpt(ctx), mailbox: ctx.mailbox, email_id: ctx.email_id };
+    // a new mail (compose) has cto/ccc fields and no rto/rcc: its recipients travel in composeFields
+    const where = ctx.compose ? {} : { ...replyRcpt(ctx), mailbox: ctx.mailbox, email_id: ctx.email_id };
     // the one-click move stays the one a revision keeps to (ctx.strategy); the owner never chose it (ctx.offer)
     const r = ctx.compose ? await post("/api/compose/draft", { ...common, ...asked })
       : opts.quick ? await post("/api/reply/quick", { ctx: ctx.token, notes: common.notes, ...where })
@@ -3304,6 +3365,7 @@ document.querySelectorAll("input[name=ohmode]").forEach(r => r.onchange = safe(a
 }));
 $("#botSave").onclick = safe(async () => {
   const token = $("#botToken").value.trim(); if (!token) return;
+  if (!confirm("手机审稿通过你自己的 Telegram 机器人工作：KOL 的来信、AI 草稿和中文对照会经过 Telegram 的服务器发到你的手机，你在手机上点了“发送”才会发出。机器人的密钥存在系统的凭据管理器里。确定开启吗？")) return;
   $("#mobileNote").className = "note"; $("#mobileNote").textContent = "正在验证…";
   try {
     const r = await post("/api/mobile/token", { token });
@@ -3710,6 +3772,7 @@ async function showGoogleState(waitForIt = false) {
 $("#sheetGoogleRecheck").onclick = safe(() => showGoogleState());
 $("#sheetGoogleAuth").onclick = safe(async () => {
   const btn = $("#sheetGoogleAuth"), link = $("#sheetGoogleLink"), note = $("#sheetGoogleNote");
+  if (!confirm("关联以后，KOL 总表的内容（KOL 名字、联系方式、报价和进展）会写进你自己 Google 账号里的表格，经过 Google 的服务器。授权凭据存在系统的凭据管理器里。确定关联吗？")) return;
   btn.disabled = true;
   try {
     let d;

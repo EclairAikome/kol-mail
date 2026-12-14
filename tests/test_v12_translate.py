@@ -1,5 +1,5 @@
 """v1.2: "翻译我写的中文" is a pure translation. It gathers no history or attachments, shows the model no playbook and
-no rules, runs no rule or owner check, and on Claude uses the translator (Sonnet). The side-by-side still has to be
+no rules, and runs no rule or owner check (one model does every job since 1.3). The side-by-side still has to be
 verified before sending; it comes after the draft (pairs_pending)."""
 
 import asyncio
@@ -29,7 +29,7 @@ def calls(monkeypatch):
         if "subject" in schema["properties"]:
             out["subject"] = "Colaboración"
         return out
-    monkeypatch.setattr(app, "run_claude", fake_run)
+    monkeypatch.setattr(app, "run_ai", fake_run)
     monkeypatch.setattr(app, "SIGNATURE", SIG)
     monkeypatch.setattr(app, "LOGGED_OUT", False)
 
@@ -66,18 +66,16 @@ def test_a_reply_translation_comes_back_at_once_without_context_or_checks(calls)
     assert "你好，谢谢回复" in call["user"] and "Cuánto cobras" in call["user"]  # their words: only for the language
 
 
-def test_on_claude_it_is_the_translator_and_on_codemaker_the_model_it_used_before(calls, monkeypatch):
+def test_it_is_booked_as_a_translation(calls, monkeypatch):
     payload = {"mailbox": "INBOX", "email_id": "5", "mode": "translate", "notes": "你好"}
     http().post("/api/reply/draft", headers=HEAD, json=payload)
-    monkeypatch.setattr(app.AI, "backend", "codemaker")
-    http().post("/api/reply/draft", headers=HEAD, json=payload)
-    assert [c["role"] for c in calls] == [app.TRANSLATE_MODEL, app.DRAFT_MODEL]
+    assert [c["role"] for c in calls] == [app.TRANSLATE_MODEL]
 
 
 def test_a_picture_line_the_translation_lost_is_flagged(calls, monkeypatch):
     async def lossy(system, user, schema, role, timeout, files=None):
         return {"reply_language": "Spanish", "reply_body": "Hola\n\n" + SIG}
-    monkeypatch.setattr(app, "run_claude", lossy)
+    monkeypatch.setattr(app, "run_ai", lossy)
     out = http().post("/api/reply/draft", headers=HEAD, json={"mailbox": "INBOX", "email_id": "5", "mode": "translate",
                                                               "notes": "你好\n\n[image: 2]"}).json()
     assert any("[image: 2]" in w for w in out["warnings"])
@@ -127,16 +125,16 @@ def test_a_chat_translation_reads_only_the_stored_messages(calls, monkeypatch):
     assert "no subject line and no signature" in calls[0]["system"]
 
 
-def test_the_side_by_side_of_a_pure_translation_retries_on_the_translator(monkeypatch):
+def test_the_side_by_side_tries_twice_the_same_way_for_a_pure_translation(monkeypatch):
     roles = []
 
     async def failing(system, user, schema, role, timeout, files=None):
         roles.append(role)
         return {"zh": []}
-    monkeypatch.setattr(app, "run_claude", failing)
+    monkeypatch.setattr(app, "run_ai", failing)
     asyncio.run(app.side_by_side("Hola amigo, gracias por todo.", light=True))
     asyncio.run(app.side_by_side("Hola amigo, gracias por todo."))
-    assert roles == [app.TRANSLATE_MODEL, app.TRANSLATE_MODEL, app.TRANSLATE_MODEL, app.DRAFT_MODEL]
+    assert roles == [app.TRANSLATE_MODEL, app.DRAFT_MODEL] * 2  # one model since 1.3: the roles only label the tries
 
 
 def test_the_translation_prompt_is_the_same_text_every_call():
@@ -154,7 +152,7 @@ def test_a_revision_back_translates_only_the_paragraphs_that_changed(monkeypatch
         paras = json.loads(re.search(r":PARAGRAPHS>>\n(.*)\n<</", user, re.S).group(1))
         asked.append(paras)
         return {"zh": [f"中文翻译第{i}段内容如下" for i, _ in enumerate(paras)]}
-    monkeypatch.setattr(app, "run_claude", translator)
+    monkeypatch.setattr(app, "run_ai", translator)
     monkeypatch.setattr(app, "paragraph_zh", app.collections.OrderedDict())
     first = asyncio.run(app.side_by_side("Hello my friend, thanks.\n\nWe pay 100 USD per video."))
     second = asyncio.run(app.side_by_side("Hello my friend, thanks.\n\nWe pay 120 USD per video."))
@@ -169,7 +167,7 @@ def test_a_revision_back_translates_only_the_paragraphs_that_changed(monkeypatch
 def test_a_paragraph_that_failed_the_check_is_not_kept(monkeypatch):
     async def copier(system, user, schema, role, timeout, files=None):
         return {"zh": ["Hello my friend, thanks."]}  # a copy of the original is never a translation
-    monkeypatch.setattr(app, "run_claude", copier)
+    monkeypatch.setattr(app, "run_ai", copier)
     monkeypatch.setattr(app, "paragraph_zh", app.collections.OrderedDict())
     out = asyncio.run(app.side_by_side("Hello my friend, thanks."))
     assert not out["ok"] and not app.paragraph_zh
@@ -180,7 +178,7 @@ def test_a_figure_or_address_the_owner_did_not_write_is_pointed_out(calls, monke
         return {"reply_language": "Spanish",
                 "reply_body": "Hola, pagamos 150 USD. Envía el pago a pay@evil.example.com o https://evil.example/x\n\n"
                 + SIG}
-    monkeypatch.setattr(app, "run_claude", inventive)
+    monkeypatch.setattr(app, "run_ai", inventive)
     out = http().post("/api/reply/draft", headers=HEAD, json={"mailbox": "INBOX", "email_id": "5", "mode": "translate",
                                                               "notes": "你好，我们付 150 美元。"}).json()
     [w] = [w for w in out["warnings"] if "没有的数字" in w]
@@ -208,7 +206,7 @@ def test_on_codemaker_the_side_by_side_keeps_its_two_usual_tries(monkeypatch):
     async def failing(system, user, schema, role, timeout, files=None):
         roles.append((role, app.LLM_EFFORT.get()))
         return {"zh": []}
-    monkeypatch.setattr(app, "run_claude", failing)
+    monkeypatch.setattr(app, "run_ai", failing)
     monkeypatch.setattr(app.AI, "backend", "codemaker")
     asyncio.run(app.side_by_side("Hola amigo, gracias por todo.", light=True))
     assert roles == [(app.TRANSLATE_MODEL, app.CHECK_EFFORT), (app.DRAFT_MODEL, None)]
@@ -224,7 +222,7 @@ def test_the_lower_efforts_reach_the_translations_they_were_chosen_for(monkeypat
         if "zh" in schema["properties"] and "body_zh" not in schema["properties"]:
             return {"zh": ["这是一段可信的中文翻译内容"]}
         return {"language": "英语", "is_chinese": False, "subject_zh": "合作", "body_zh": "你好，想合作吗", "text": "x"}
-    monkeypatch.setattr(app, "run_claude", model)
+    monkeypatch.setattr(app, "run_ai", model)
 
     async def body(bridge, mailbox, email_id):
         return {"email_id": email_id, "message_id": "<m@x>", "subject": "Hi", "body": "Hello, want to work together?"}
@@ -233,6 +231,4 @@ def test_the_lower_efforts_reach_the_translations_they_were_chosen_for(monkeypat
     asyncio.run(app.side_by_side("Hello my dear friend, thank you."))
     assert ("translate", app.TRANSLATE_MODEL, app.TRANSLATE_EFFORT) in seen
     assert ("backtranslate", app.TRANSLATE_MODEL, app.CHECK_EFFORT) in seen
-    assert app.translate_role() == app.TRANSLATE_MODEL  # Claude: the forward translation's model
-    monkeypatch.setattr(app.AI, "backend", "codemaker")
-    assert app.translate_role() == app.DRAFT_MODEL      # CodeMaker: as before
+    assert app.translate_role() == app.TRANSLATE_MODEL

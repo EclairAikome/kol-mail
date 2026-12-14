@@ -423,36 +423,6 @@ def test_telegram_lines_show_what_came_with_the_text():
 
 # ---------------------------------------------------------------- llm: files reach the model
 
-def test_claude_gets_files_as_content_blocks_with_tools_still_off(tmp_path, monkeypatch):
-    img = tmp_path / "file.png"
-    img.write_bytes(PNG)
-    seen = {}
-
-    class Proc:
-        returncode = 0
-
-        async def communicate(self, data):
-            seen["stdin"] = data
-            return (b'{"type":"system","subtype":"init"}\n'
-                    b'{"type":"result","is_error":false,"structured_output":{"what_zh":"x","transcript":"y"}}\n'), b""
-
-        def kill(self):
-            pass
-
-    async def fake_exec(*args, **kw):
-        seen["args"] = list(args)
-        return Proc()
-    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
-    out = run(llm._claude("claude.exe", "m", "S", "Transcribe", mt.READ_SCHEMA, tmp_path, 30, [img]))
-    assert out == {"what_zh": "x", "transcript": "y"}
-    args = seen["args"]
-    assert args[args.index("--tools") + 1] == "" and "--input-format" in args and "stream-json" in args
-    turn = json.loads(seen["stdin"])
-    content = turn["message"]["content"]
-    assert content[0] == {"type": "text", "text": "Transcribe"}
-    assert content[1]["type"] == "image" and base64.b64decode(content[1]["source"]["data"]) == PNG
-
-
 def test_codemaker_gets_files_with_the_equals_form(tmp_path, monkeypatch):
     img = tmp_path / "file.png"
     img.write_bytes(PNG)

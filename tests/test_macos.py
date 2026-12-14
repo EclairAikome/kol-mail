@@ -40,17 +40,11 @@ def test_codemaker_found_where_its_mac_installer_puts_it(mac_home):
     assert llm.find_codemaker() == str(cm)
 
 
-def test_claude_found_in_the_native_install_folder(mac_home):
-    assert llm.find_claude() is None
-    claude = executable(mac_home / ".local" / "bin" / "claude")
-    assert Path(llm.find_claude()) == claude
-
-
 def test_configured_path_wins(mac_home):
-    other = executable(mac_home / "elsewhere" / "claude")
-    executable(mac_home / ".local" / "bin" / "claude")
-    assert llm.find_claude(str(other)) == str(other)
-    assert llm.Settings(backend="claude", claude_bin=str(other)).binary() == str(other)
+    other = executable(mac_home / "elsewhere" / "codemaker")
+    executable(mac_home / ".codemaker" / "bin" / "codemaker")
+    assert llm.find_codemaker(str(other)) == str(other)
+    assert llm.Settings(backend="codemaker", bins={"codemaker": str(other)}).binary() == str(other)
 
 
 def test_sheet_tool_lock_without_msvcrt(tmp_path, monkeypatch):

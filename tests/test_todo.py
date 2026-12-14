@@ -407,6 +407,7 @@ def test_once_a_day_the_butler_is_updated_and_checked_and_its_problems_reported(
     monkeypatch.setattr(app, "todo_report", lambda where, error: sent.append((where, error)))
     monkeypatch.setattr(app, "todo_keeper", {"day": "", "public": False, "version": "", "update": None, "doctor": None})
     monkeypatch.setattr(app.butlerkeeper, "is_public_copy", lambda folder: True)
+    monkeypatch.setitem(app.CFG, "todo", {**(app.CFG.get("todo") or {}), "auto_update": True})
     monkeypatch.setattr(app.butlerkeeper, "doctor", lambda b: {"status": "problems", "version": "0.2.4",
                                                               "problems": ["选的是 CodeMaker，但哪里都没找到它的命令行"]})
     monkeypatch.setattr(app.butlerkeeper, "update", lambda b, v: {"status": "error", "error": "本地改过 review.py"})

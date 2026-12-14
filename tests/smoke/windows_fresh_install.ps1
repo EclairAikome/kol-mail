@@ -34,9 +34,9 @@ $cmLog = Join-Path $cmDir "calls.jsonl"
 if ($LASTEXITCODE -ne 0) { throw "could not set up the fake CodeMaker" }
 $env:Path = "$cmDir;$env:Path"
 
-Step "install.ps1, answering like a colleague: CodeMaker, no KOL sheet"
+Step "install.ps1, answering like a colleague: no KOL sheet"
 $answers = Join-Path $Work "answers.txt"
-[IO.File]::WriteAllText($answers, "codemaker`r`n`r`n", (New-Object Text.UTF8Encoding $false))
+[IO.File]::WriteAllText($answers, "`r`n", (New-Object Text.UTF8Encoding $false))
 $out, $err = (Join-Path $Work "install.out.txt"), (Join-Path $Work "install.err.txt")
 $installer = Join-Path $Source "install.ps1"
 # cmd /c: chcp 65001 first, as the colleague kit does, then the installer in that same console
@@ -57,7 +57,7 @@ $settings = Get-Content -Raw -Encoding UTF8 (Join-Path $Dir "app\data\settings.j
 Check ($settings.llm.backend -eq "codemaker") "settings: backend codemaker"
 Check ("$($settings.llm.codemaker_bin)" -like "$cmDir*") "settings: the CodeMaker the check verified"
 $runs = @(Get-Content -Encoding UTF8 $cmLog | Where-Object { $_ -match '"argv": \["run"' })
-Check ($runs.Count -eq 2) "two model calls (translate, draft) ($($runs.Count))"
+Check ($runs.Count -eq 1) "one model call (one model does every job) ($($runs.Count))"
 Check (-not ($runs -match '"--agent"')) "no --agent (old CodeMaker crashes on it)"
 
 $Py = Join-Path $Dir "venv\Scripts\python.exe"
@@ -73,7 +73,7 @@ Step "a password with a BOM through install.ps1's Invoke-McpWithSecret (chcp 650
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$errors)
 $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
-    Where-Object { @("Run-Native", "Join-NativeArgs", "Invoke-McpWithSecret") -contains $_.Name } |
+    Where-Object { @("Run-Native", "Join-NativeArgs", "Invoke-WithSecret", "Invoke-McpWithSecret") -contains $_.Name } |
     ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
 & chcp.com 65001 | Out-Null
 [Console]::InputEncoding = [Text.Encoding]::UTF8  # with a BOM preamble, as chcp 65001 leaves it

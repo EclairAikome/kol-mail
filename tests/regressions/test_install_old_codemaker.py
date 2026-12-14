@@ -18,4 +18,4 @@ def test_the_installer_ai_check_passes_on_old_and_new_codemaker(ai_check, fake_c
     assert answer is not None, out
     assert answer["errors"] == [] and code == 0, json.dumps(answer["errors"], ensure_ascii=False)
     runs = [c for c in calls(log) if c[:1] == ["run"]]
-    assert len(runs) == 2 and all("--agent" not in c for c in runs)
+    assert len(runs) == 1 and all("--agent" not in c for c in runs)  # one model does every job: one call

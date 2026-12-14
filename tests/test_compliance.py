@@ -174,7 +174,7 @@ class Calls(list):
 
 
 def fake_model(monkeypatch, bodies: list[str], fail_from: int = 0, verdicts=None, check_fails: bool = False):
-    """run_claude faked: drafts come from bodies in turn (from call fail_from on, the model fails); each
+    """run_ai faked: drafts come from bodies in turn (from call fail_from on, the model fails); each
     back-translation is Chinese with its paragraph echoed, so a side-by-side shows which text it belongs to. The
     owner check answers from verdicts in turn, each (rule ids the owner asked for, instructions missed); by default
     the owner asked for none of the flags and nothing is missed. check_fails: the owner check fails."""
@@ -182,24 +182,24 @@ def fake_model(monkeypatch, bodies: list[str], fail_from: int = 0, verdicts=None
     calls = Calls()
     calls.checks = []
 
-    async def fake_claude(system, user_text, schema, model, timeout, files=None):
+    async def fake_ai(system, user_text, schema, model, timeout, files=None):
         if schema is replyflow.PARAGRAPHS_SCHEMA:
             paragraphs = json.loads(user_text.split(">>\n", 1)[1].rsplit("\n<</", 1)[0])
             return {"zh": [f"这是这一段话的中文翻译内容，原文是：{p}" for p in paragraphs]}
         if schema is replyflow.OWNER_CHECK_SCHEMA:
             calls.checks.append(user_text)
             if check_fails:
-                raise app.ClaudeError("超时")
+                raise app.AIError("超时")
             allowed, missed = (verdicts or [((), [])])[min(len(calls.checks), len(verdicts or [0])) - 1]
             flags = json.loads(user_text.split(":FLAGS>>\n", 1)[1].rsplit("\n<</", 1)[0])
             return {"flags": [{"id": f["id"], "owner_asked": f["id"] in allowed, "why_zh": "x"} for f in flags],
                     "missed": list(missed)}
         calls.append(user_text)
         if fail_from and len(calls) >= fail_from:
-            raise app.ClaudeError("超时")
+            raise app.AIError("超时")
         return {"reply_language": "English", "reply_body": bodies[min(len(calls), len(bodies)) - 1],
                 "notes_zh": f"第 {len(calls)} 版", "needs_approval_zh": "无"}
-    monkeypatch.setattr(app, "run_claude", fake_claude)
+    monkeypatch.setattr(app, "run_ai", fake_ai)
     monkeypatch.setattr(app, "read_file", lambda path, what: PLAYBOOK)
     return calls
 

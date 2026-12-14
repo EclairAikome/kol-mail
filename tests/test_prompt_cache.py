@@ -57,7 +57,7 @@ def fake_model(monkeypatch, bodies):
                     "options": [{"title_zh": t, "approach_zh": "a", "why_zh": "w", "risk_zh": "无"} for t in "AB"]}
         body = bodies[min(len([c for c in calls if c["kind"] in ("draft", "rewrite")]) - 1, len(bodies) - 1)]
         return {"reply_language": "English", "reply_body": body, "notes_zh": "n", "needs_approval_zh": "无"}
-    monkeypatch.setattr(app, "run_claude", fake)
+    monkeypatch.setattr(app, "run_ai", fake)
     return calls
 
 
@@ -126,13 +126,11 @@ def test_the_short_prompts_stay_the_same_from_call_to_call_too(tmp_path, monkeyp
 def test_usage_is_logged_by_kind(tmp_path, monkeypatch):
     log = tmp_path / "llm_usage.jsonl"
     monkeypatch.setattr(llm, "USAGE_LOG", log)
-    counts = llm.usage_counts("claude", {"usage": {"input_tokens": 10, "cache_creation_input_tokens": 2000,
-                                                   "cache_read_input_tokens": 5000, "output_tokens": 300},
-                                         "total_cost_usd": 0.01})
-    llm.log_usage("draft", "claude", "m", counts)
+    counts = llm.codemaker_usage({"input": 7, "output": 3, "cache": {"read": 5000, "write": 0}})
+    assert counts == {"input_tokens": 7, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 5000,
+                      "output_tokens": 3}
+    llm.log_usage("draft", "codemaker", "m", counts)
     line = json.loads(log.read_text(encoding="utf-8"))
-    assert line["kind"] == "draft" and line["cache_read_input_tokens"] == 5000 and line["cost_usd"] == 0.01
-    cm = llm.usage_counts("codemaker", {"input": 7, "output": 3, "cache": {"read": 100, "write": 0}})
-    assert cm == {"input_tokens": 7, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 100, "output_tokens": 3}
+    assert line["kind"] == "draft" and line["cache_read_input_tokens"] == 5000
     monkeypatch.setattr(llm, "USAGE_LOG", None)
-    llm.log_usage("draft", "claude", "m", counts)  # nowhere to log: nothing happens
+    llm.log_usage("draft", "codemaker", "m", counts)  # nowhere to log: nothing happens

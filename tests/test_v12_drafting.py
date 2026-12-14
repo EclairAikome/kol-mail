@@ -40,7 +40,7 @@ def world(monkeypatch):
         if "strategy_zh" in schema["properties"]:
             out["strategy_zh"] = "对方直接问价，直接给出 100 美元。"
         return out
-    monkeypatch.setattr(app, "run_claude", fake_run)
+    monkeypatch.setattr(app, "run_ai", fake_run)
     monkeypatch.setattr(app, "SIGNATURE", SIG)
     monkeypatch.setattr(app, "LOGGED_OUT", False)
     gathered = []
@@ -162,7 +162,7 @@ def test_a_check_of_another_mailbox_or_unknown_id_is_not_found(world):
 
 def test_a_failed_side_by_side_leaves_the_draft_with_a_failed_check(world, monkeypatch):
     async def broken(ctx, draft, **kw):
-        raise app.ClaudeError("AI 超时")
+        raise app.AIError("AI 超时")
     monkeypatch.setattr(app, "enforce_rules", broken)
 
     async def steps(client):

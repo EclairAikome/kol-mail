@@ -122,11 +122,11 @@ def test_telegram_case_keeps_media_and_the_longer_history(monkeypatch):
 def test_draft_tells_the_owner_about_unread_materials(monkeypatch):
     seen = {}
 
-    async def fake_claude(system, user_text, schema, model, timeout, files=None):
+    async def fake_ai(system, user_text, schema, model, timeout, files=None):
         seen["user"] = user_text
         return {"reply_language": "English", "reply_body": "Thanks!\n\n" + app.SIGNATURE, "notes_zh": "",
                 "needs_approval_zh": "无"}
-    monkeypatch.setattr(app, "run_claude", fake_claude)
+    monkeypatch.setattr(app, "run_ai", fake_ai)
     monkeypatch.setattr(app, "read_file", lambda path, what: "playbook")
     ctx = {"channel": "email", "msg": {"date": "d", "sender": "a@b.c", "subject": "Hi", "body": "kit attached",
                                        "attachments": ["kit.pdf"]},
@@ -160,7 +160,7 @@ def test_codemaker_reads_a_pdf_from_its_text_layer_without_an_ai_call(monkeypatc
 
     async def boom(*a, **k):
         raise AssertionError("no AI call")
-    monkeypatch.setattr(app, "run_claude", boom)
+    monkeypatch.setattr(app, "run_ai", boom)
     kit = tmp_path / "file.pdf"
     kit.write_bytes(text_pdf(["Media Kit - GamerX", "Price: 600 USD per integration"]))
     got = asyncio.run(app.read_visual(kit))
@@ -172,14 +172,14 @@ def test_codemaker_reads_a_pdf_from_its_text_layer_without_an_ai_call(monkeypatc
         asyncio.run(app.read_visual(scan))
 
 
-def test_claude_still_looks_at_pdfs_itself(monkeypatch, tmp_path):
-    monkeypatch.setattr(app.AI, "backend", "claude")
+def test_a_backend_that_reads_pdfs_itself_gets_the_pdf(monkeypatch, tmp_path):
+    monkeypatch.setattr(app.AI, "backend", "another-backend")
     seen = []
 
-    async def fake_claude(system, user_text, schema, model, timeout, files=None):
+    async def fake_ai(system, user_text, schema, model, timeout, files=None):
         seen.append(files)
         return {"what_zh": "media kit", "transcript": "x"}
-    monkeypatch.setattr(app, "run_claude", fake_claude)
+    monkeypatch.setattr(app, "run_ai", fake_ai)
     kit = tmp_path / "file.pdf"
     kit.write_bytes(text_pdf(["a"]))
     asyncio.run(app.read_visual(kit))

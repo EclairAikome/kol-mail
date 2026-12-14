@@ -22,9 +22,8 @@
     "telegram_mcp": ""
   },
   "llm": {
-    "backend": "claude",
-    "models": {},
-    "claude_bin": "",
+    "backend": "codemaker",
+    "model": "",
     "codemaker_bin": ""
   },
   "mobile": {

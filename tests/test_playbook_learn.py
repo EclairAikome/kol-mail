@@ -128,7 +128,7 @@ def fake_model(monkeypatch, answers):
     async def fake(system, user, schema, model, timeout, files=None):
         calls.append({"system": system, "user": user, "kind": app.LLM_KIND.get()})
         return answers[len(calls) - 1]
-    monkeypatch.setattr(app, "run_claude", fake)
+    monkeypatch.setattr(app, "run_ai", fake)
     return calls
 
 

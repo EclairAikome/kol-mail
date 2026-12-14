@@ -74,7 +74,7 @@ class Judge:
     async def __call__(self, relation, content):
         self.asked.append((content["email_id"], relation))
         if self.down:
-            raise app.ClaudeUnavailable("找不到 Claude Code 命令行")
+            raise app.AIUnavailable("找不到 AI 命令行")
         await asyncio.sleep(self.delay)
         return self.verdicts.get(content["email_id"], self.default)
 

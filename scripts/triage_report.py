@@ -10,7 +10,7 @@ any pasted installer output. For each report this script:
 1. Masks what may not go public before anything is written: e-mail addresses that are not example ones, Windows and
    Mac user folders, tokens and webhook addresses (the built-in rules of tools/publish.py), and every pattern in
    data/publish-denylist.txt when it exists. The test lands in tests/ and is published with the code.
-2. Reads what it can: version, Windows or Mac, Python, CodeMaker and Claude Code versions, the installer step
+2. Reads what it can: version, Windows or Mac, Python and CodeMaker versions, the installer step
    ([5/8]) and the error line (a traceback's last line, else the first line that says error, 失败, 超时 ...).
 3. Gives the error a signature (the error with numbers, paths and quoted values taken out). A report whose signature
    is already in tests/regressions/, or that holds the words of a test's "Matches:" line, is a known bug: the script
@@ -112,7 +112,6 @@ def facts(text: str) -> dict:
         "platform": platform,
         "python": python,
         "codemaker": first(r"codemaker\S*\s*(?:v|version\s*)?(\d+\.\d+\.\d+)"),
-        "claude": first(r"claude(?: code)?\s*(?:v|version\s*)?(\d+\.\d+\.\d+)"),
         "step": f"{step[-1]}/8" if step else "",
         "error": error_line(text),
     }
@@ -155,7 +154,7 @@ def docstring_safe(text: str) -> str:
 def render(report: str, info: dict, sig: str, name: str) -> str:
     about = " · ".join(f"{label} {info[key]}" for key, label in (
         ("version", "KOL Mail"), ("platform", "on"), ("python", "Python"), ("codemaker", "CodeMaker"),
-        ("claude", "Claude Code"), ("step", "installer step")) if info[key])
+        ("step", "installer step")) if info[key])
     kind = docstring_safe(info["kind"] or "report")
     error = docstring_safe(info["error"]) or "(the report names none: read REPORT)"
     # one literal per line: a newline written as an escape would glue its "n" onto an address that starts the

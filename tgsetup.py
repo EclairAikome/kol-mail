@@ -10,10 +10,13 @@ KOL Mail runs on, and only then is the whole folder moved into place: a half-mad
 
 The login runs in tglogin.py, a helper started with the component's Python (Telethon lives there, not in KOL Mail's
 venv), because Telethon keeps the code's hash on its client between "send me a code" and "here is the code". On
-success data/telegram/.env gets TELEGRAM_SESSION_STRING (the login app.py hands telegram-mcp) and this account's
-TELEGRAM_API_ID / TELEGRAM_API_HASH, which telegram-mcp needs and a fresh install has nowhere else; backend_env()
-passes those to the child. The owner's checkout keeps its own .env for them, untouched. The code, the 2FA password,
-the API hash and the session string are never logged and never sent back to the page."""
+success the system's credential store (secretstore.py, secret SECRET, .env-style KEY=value lines) gets
+TELEGRAM_SESSION_STRING (the login app.py hands telegram-mcp) and this account's TELEGRAM_API_ID / TELEGRAM_API_HASH,
+which telegram-mcp needs and a fresh install has nowhere else; app.py passes them to the child in its environment
+when it starts it (backend_env()), so they are never on disk. data/telegram/.env held them before 1.3: it is read
+only until config.migrate_secrets moved it into the store. The owner's checkout keeps its own .env for its own
+tools, untouched. The code, the 2FA password, the API hash and the session string are never logged and never sent
+back to the page."""
 
 from __future__ import annotations
 
@@ -42,9 +45,11 @@ from starlette.routing import Route
 
 import accounts
 import config
+import secretstore
 
 BASE = Path(__file__).resolve().parent
 HELPER = BASE / "tglogin.py"
+SECRET = "telegram_session_env"  # config.SECRET_FILES: the login's KEY=value lines in the credential store
 COMMIT = "6b925e5ed86435b4285f063a561f9ea284b3e36e"  # the owner's tested checkout
 ZIP_URL = f"https://codeload.github.com/chigwell/telegram-mcp/zip/{COMMIT}"
 # tree_digest() of that commit's files: codeload's zip and `git archive` of the owner's checkout give the same value
@@ -119,13 +124,17 @@ def mask_phone(phone: str) -> str:
 
 
 def read_env(path: Path) -> dict[str, str]:
-    """KEY=value lines (the first one of a key wins, as app.py's telegram_session() reads it); comments, `export`
-    and quotes as python-dotenv allows them in telegram-mcp's own .env."""
-    out: dict[str, str] = {}
+    """KEY=value lines of a file (parse_env); {} when it cannot be read."""
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        return parse_env(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError):
-        return out
+        return {}
+
+
+def parse_env(text: str) -> dict[str, str]:
+    """KEY=value lines (the first one of a key wins); comments, `export` and quotes as python-dotenv allows them in
+    telegram-mcp's own .env."""
+    out: dict[str, str] = {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -180,15 +189,20 @@ def move(src: Path, dst: Path) -> None:
 
 
 def write_env(path: Path, changes: dict[str, str | None]) -> None:
-    """Set the given keys (None removes them), keeping every other line and the file's line endings. A key that
-    appears twice keeps one line, so app.py's first-match reader and this file agree."""
-    for value in changes.values():
-        if value is not None and ("\n" in value or "\r" in value):
-            raise ValueError("a .env value cannot hold a line break")
+    """Set the given keys of a file (env_text), written privately."""
     try:
         text = path.read_bytes().decode("utf-8-sig")  # bytes: read_text would turn CRLF into LF before we see it
     except FileNotFoundError:
         text = ""
+    write_private(path, env_text(text, changes))
+
+
+def env_text(text: str, changes: dict[str, str | None]) -> str:
+    """Set the given keys (None removes them), keeping every other line and the text's line endings. A key that
+    appears twice keeps one line, so a first-match reader and this text agree."""
+    for value in changes.values():
+        if value is not None and ("\n" in value or "\r" in value):
+            raise ValueError("a .env value cannot hold a line break")
     newline = "\r\n" if "\r\n" in text else "\n"
     out, seen = [], set()
     for line in text.splitlines():
@@ -200,7 +214,7 @@ def write_env(path: Path, changes: dict[str, str | None]) -> None:
             continue
         out.append(line)
     out += [f"{k}={v}" for k, v in changes.items() if k not in seen and v is not None]
-    write_private(path, newline.join(out) + newline if out else "")
+    return newline.join(out) + newline if out else ""
 
 
 def clean_me(doc) -> dict | None:
@@ -323,7 +337,9 @@ class Setup:
     def __init__(self, data: Path):
         self.data = data
         self.dir = data / "telegram"
-        self.env_file = self.dir / ".env"  # app.py's TG_SESSION_FILE
+        self.env_file = self.dir / ".env"  # app.py's TG_SESSION_FILE: before 1.3, read until it moved to the store
+        self.stored: str | None = None  # the store's text as last read or written here ("": none); None: not read
+        self.store_warned = False
         self.me_file = self.dir / "me.json"
         self.home = data / "telegram-mcp"
         self.python = base_python()
@@ -359,13 +375,56 @@ class Setup:
         loc = self.location()
         return loc if (loc / "main.py").is_file() and venv_python(loc).is_file() else None
 
+    def _store_text(self) -> str | None:
+        """The login's lines from the credential store; None when it holds none or cannot be read (then the old
+        file is what there is). Read once: only this process writes them."""
+        if self.stored is None:
+            try:
+                self.stored = secretstore.get(SECRET)
+            except (secretstore.SecretStoreError, OSError) as e:
+                if not self.store_warned:
+                    self.store_warned = True
+                    self.log("telegram login: credential store unreadable", type(e).__name__)
+                return None
+        return self.stored or None
+
+    def env_values(self) -> dict[str, str]:
+        """KOL Mail's own Telegram login (session, API ID and hash): the credential store first, else the .env an
+        older version wrote (not moved yet, or the store cannot be read)."""
+        text = self._store_text()
+        return parse_env(text) if text is not None else read_env(self.env_file)
+
+    def save_env(self, changes: dict[str, str | None]):
+        """Change the login's keys (None removes one) in the credential store, never in a file; the old .env goes
+        once the store has them. secretstore.SecretStoreError when the store cannot take them, except for a removal
+        only (a logout), which then removes the key from the old file instead."""
+        text = self._store_text()
+        if text is None:
+            try:
+                text = self.env_file.read_bytes().decode("utf-8-sig")
+            except FileNotFoundError:
+                text = ""
+        new = env_text(text, changes)
+        if not parse_env(new):
+            new = ""  # nothing but comments left: no secret worth keeping
+        try:
+            secretstore.put(SECRET, new)
+        except (secretstore.SecretStoreError, OSError):
+            if all(v is None for v in changes.values()) and self.env_file.exists():
+                write_env(self.env_file, changes)
+                self.stored = None
+                return
+            raise
+        self.stored = new
+        self.env_file.unlink(missing_ok=True)
+
     def session(self) -> str | None:
-        return read_env(self.env_file).get("TELEGRAM_SESSION_STRING") or None
+        return self.env_values().get("TELEGRAM_SESSION_STRING") or None
 
     def backend_env(self) -> dict[str, str]:
         """This account's API ID and hash for the telegram-mcp child (process env beats its own .env). Empty for the
         owner's setup, whose keys live in the checkout's .env."""
-        values = read_env(self.env_file)
+        values = self.env_values()
         api_id, api_hash = values.get("TELEGRAM_API_ID", ""), values.get("TELEGRAM_API_HASH", "")
         if API_ID.fullmatch(api_id) and API_HASH.fullmatch(api_hash.lower()):
             return {"TELEGRAM_API_ID": api_id, "TELEGRAM_API_HASH": api_hash}
@@ -723,12 +782,12 @@ class Setup:
             raise SetupError("登录助手的回复看不懂，请重新发送验证码", 502)
         me = clean_me(doc.get("me"))
         try:
-            write_env(self.env_file, {"TELEGRAM_SESSION_STRING": session, "TELEGRAM_API_ID": api[0],
-                                      "TELEGRAM_API_HASH": api[1]})
-        except (OSError, ValueError, UnicodeDecodeError) as e:
+            self.save_env({"TELEGRAM_SESSION_STRING": session, "TELEGRAM_API_ID": api[0],
+                           "TELEGRAM_API_HASH": api[1]})
+        except (OSError, ValueError, UnicodeDecodeError, secretstore.SecretStoreError) as e:
             self.log("telegram login could not be saved", type(e).__name__)
             await self._end_remote(session, api)  # never an unused "KOL Mail" login left on the account
-            raise SetupError(f"登录成功了，但是登录信息存不进 {self.env_file}（{type(e).__name__}），请再登录一次",
+            raise SetupError(f"登录成功了，但是登录信息存不进系统的凭据存储（{type(e).__name__}），请再登录一次",
                              500) from e
         with contextlib.suppress(OSError):  # only the name for the page
             if me:
@@ -748,7 +807,11 @@ class Setup:
         if session is None:
             self.me_file.unlink(missing_ok=True)
             return {"ok": True, "remote": True, "note": ""}
-        write_env(self.env_file, {"TELEGRAM_SESSION_STRING": None})
+        try:
+            self.save_env({"TELEGRAM_SESSION_STRING": None})
+        except (OSError, secretstore.SecretStoreError) as e:
+            self.log("telegram logout could not be saved", type(e).__name__)
+            raise SetupError(f"退出登录没存上（{type(e).__name__}），稍后再试一次", 500) from e
         self.me_file.unlink(missing_ok=True)
         self.log("telegram logged out here")
         await self._changed()

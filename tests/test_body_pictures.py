@@ -213,7 +213,7 @@ def test_a_rewrite_that_drops_a_picture_line_says_so(tmp_path, monkeypatch):
     async def model(system, user, schema, role, timeout, files=None):
         return {"reply_language": "English", "reply_body": "Hi!\n\nThanks a lot.\n\n" + app.SIGNATURE,
                 "notes_zh": "n", "needs_approval_zh": "无"}
-    monkeypatch.setattr(app, "run_claude", model)
+    monkeypatch.setattr(app, "run_ai", model)
     ctx = {"channel": "email", "msg": {"date": "d", "sender": "a@example.com", "subject": "Hi", "body": "Rates?"},
            "earlier": [], "ours": [], "materials": []}
     draft = asyncio.run(app.write_draft(ctx, previous=previous, feedback="更热情一点"))

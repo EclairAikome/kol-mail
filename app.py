@@ -1,7 +1,7 @@
-"""KOL Mail: a local web mail reader with Claude Code translation and reply drafting.
+"""KOL Mail: a local web mail reader with AI translation and reply drafting.
 
 Mail access goes through the existing mcp-email-server (it keeps the credentials).
-Translation and drafting call the Claude Code CLI in print mode with all tools
+Translation and drafting call an AI command line (llm.py) with all tools
 disabled, so email content can only ever be text to translate, never instructions.
 Binds to 127.0.0.1 only.
 """
@@ -61,6 +61,7 @@ import llm  # noqa: E402
 import materials  # noqa: E402
 import mobile  # noqa: E402
 import feedback  # noqa: E402
+import secretstore  # noqa: E402
 import updater  # noqa: E402
 import butlerkeeper  # noqa: E402
 import outgoing  # noqa: E402
@@ -154,7 +155,7 @@ OWNER_KEY = (IDENTITY["name"] or "").strip().lower()  # our own name in a quote 
 
 BASE = config.BASE
 DATA = config.DATA
-CLAUDE_CWD = DATA / "claude-cwd"
+AI_CWD = DATA / "ai-cwd"
 DB_PATH = DATA / "cache.sqlite3"
 AUTOREPLY_CONFIG = DATA / "autoreply.json"  # per user: holidays, switches, texts (copied from the example once)
 if not AUTOREPLY_CONFIG.exists():
@@ -166,16 +167,17 @@ if not AUTOREPLY_CONFIG.exists():
 AUTOREPLY_DB = DATA / "autoreply.sqlite3"
 AUTOREPLY_RECORD = _path("autoreply_record", "KOL_AUTOREPLY_RECORD") or DATA / "自动回复记录.md"
 TG_REPO = _path("telegram_mcp", "KOL_TELEGRAM_MCP")
-# A login of its own: telegram-mcp's .env session belongs to Claude Code, and one session must never be
-# used by two processes at once.
+# A login of its own: telegram-mcp's .env session belongs to the owner's other tools, and one session must never
+# be used by two processes at once. Kept in the system's credential store (tgsetup.py); this file held it before 1.3.
 TG_SESSION_FILE = DATA / "telegram" / ".env"
 TG_SERVICE_CHATS = {777000, 42777}  # Telegram's own notification accounts
 TG_HISTORY = 50  # messages of a chat read for an off-hours case (the AI draft sees all of them)
-AI = llm.Settings(backend=CFG["llm"]["backend"], models=CFG["llm"]["models"], claude_bin=CFG["llm"]["claude_bin"],
-                  codemaker_bin=CFG["llm"]["codemaker_bin"], workdir=CLAUDE_CWD)
+AI = llm.Settings(backend=CFG["llm"]["backend"], model=CFG["llm"].get("model") or "",
+                  bins={k[:-4]: v for k, v in CFG["llm"].items() if k.endswith("_bin")}, workdir=AI_CWD)
 def feedback_address() -> tuple[str, str]:
-    """The POPO robot address and where it came from: settings.json ("settings"), else the release ("release")."""
-    return feedback.address(CFG["feedback"].get("popo_webhook"), BASE)
+    """The POPO robot address and where it came from ("settings": the 设置 page or the installer; kept in the
+    system's credential store, config.SECRET_SETTINGS), or ("", "")."""
+    return feedback.address(CFG["feedback"].get("popo_webhook"))
 
 
 def apply_feedback_address():
@@ -187,6 +189,9 @@ def apply_feedback_address():
                          context=lambda: [f"AI {AI.label()} {AI.binary() or '（没找到命令行）'}"])
 
 
+# Secrets an older version or the installer left in plain text (settings.json, data/ext_token, the Google and
+# Telegram logins) go into the system's credential store before anything uses them.
+config.migrate_secrets(DATA)
 apply_feedback_address()
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
@@ -795,10 +800,10 @@ def send_outcome(result: str, recipients: list[str]) -> tuple[bool, str, str | N
     return True, "" if m["copy"] == "succeeded" else COPY_MISSING, m["mid"]
 
 
-# ---------------------------------------------------------------- AI runner (llm.py: Claude Code or CodeMaker)
+# ---------------------------------------------------------------- AI runner (llm.py)
 
-ClaudeError = llm.LLMError
-ClaudeUnavailable = llm.LLMUnavailable
+AIError = llm.LLMError
+AIUnavailable = llm.LLMUnavailable
 
 
 # What the next model call of this task is for (strategy, draft, rewrite, ...): llm_usage.jsonl counts tokens by it.
@@ -809,9 +814,8 @@ def call_kind(kind: str) -> None:
     LLM_KIND.set(kind)
 
 
-# How hard the translating calls think (option e of the v1.2 plan, the owner's yes of 2026-12-05). Claude Code takes
-# --effort; CodeMaker takes it as --variant where its version has one, otherwise the model's own default
-# (llm.supports_effort). The drafting calls keep the CLI's default.
+# How hard the translating calls think (option e of the v1.2 plan, the owner's yes of 2026-12-05). CodeMaker takes it
+# as --variant where its version has one, otherwise the model's own default (llm.supports_effort). The drafting calls keep the CLI's default.
 TRANSLATE_EFFORT = "medium"  # an incoming mail or chat message into Chinese
 CHECK_EFFORT = "low"         # the back-translation of an outgoing text, paragraph by paragraph (verified anyway)
 
@@ -834,9 +838,10 @@ async def sanitized(msg: dict) -> dict:
     return msg
 
 
-async def run_claude(system_prompt: str, user_text: str, schema: dict, model: str, timeout: int,
+async def run_ai(system_prompt: str, user_text: str, schema: dict, model: str, timeout: int,
                      files: list[Path] | None = None) -> dict:
-    """model is a role (TRANSLATE_MODEL or DRAFT_MODEL); the backend and the actual model come from settings.
+    """model is a role (what the call is for: TRANSLATE_MODEL, DRAFT_MODEL, ...); every role uses the one model of
+    settings.json (llm.model, empty = chosen automatically).
     files: checked images or PDFs the model is shown. call_kind and call_effort before it say what the call is for
     and how hard it thinks."""
     kind, effort = LLM_KIND.get(), LLM_EFFORT.get()
@@ -918,7 +923,7 @@ finder = MailBridge("search", parallel=3)  # server-side search: one folder per 
 jobs: collections.deque = collections.deque()   # (message_id, mailbox, email_id)
 queued: set[str] = set()
 job_event = asyncio.Event()
-state = {"last_scan": None, "scan_error": None, "translating": None, "claude_error": None, "prefetched": None,
+state = {"last_scan": None, "scan_error": None, "translating": None, "ai_error": None, "prefetched": None,
          "autoreply_error": None, "telegram_error": None, "sheet_error": None, "notify_error": None,
          "unread_rev": 0,  # bumped whenever the unread state (or a shown date) changes, so the page knows to repaint
          "autoreply_alert": None, "mobile_error": None,  # last off-hours failure; stays visible until the next successful auto-reply
@@ -926,13 +931,9 @@ state = {"last_scan": None, "scan_error": None, "translating": None, "claude_err
 
 
 def telegram_session() -> str | None:
-    try:
-        for line in TG_SESSION_FILE.read_text(encoding="utf-8").splitlines():
-            if line.startswith("TELEGRAM_SESSION_STRING="):
-                return line.split("=", 1)[1].strip() or None
-    except OSError:
-        pass
-    return None
+    """KOL Mail's own Telegram login: in the system's credential store (tgsetup.SECRET), or TG_SESSION_FILE while
+    it has not moved there yet."""
+    return tgsetup.default().session()
 
 
 def telegram_params() -> StdioServerParameters | None:
@@ -1635,7 +1636,7 @@ async def translate_job(message_id: str, mailbox: str, email_id: str):
     text = f"Subject: {msg.get('subject', '')}\n\n{msg.get('body', '')}"
     call_kind("translate")
     call_effort(TRANSLATE_EFFORT)
-    result = await run_claude(TRANSLATE_SYSTEM, text, TRANSLATE_SCHEMA, TRANSLATE_MODEL, timeout=180)
+    result = await run_ai(TRANSLATE_SYSTEM, text, TRANSLATE_SCHEMA, TRANSLATE_MODEL, timeout=180)
     digest = body_hash(msg.get("body", ""))
     if result.get("stance"):  # how the other side answered our last reply: material for the playbook review
         with contextlib.suppress(Exception):
@@ -1646,7 +1647,7 @@ async def translate_job(message_id: str, mailbox: str, email_id: str):
         cache.put(message_id, status="skipped", language=result.get("language") or "中文",
                   subject_zh=None, body_zh=None, error=None, body_hash=digest)
     elif not (result.get("body_zh") or "").strip():
-        raise ClaudeError("译文为空")
+        raise AIError("译文为空")
     else:
         cache.put(message_id, status="done", language=result.get("language"), subject_zh=result.get("subject_zh"),
                   body_zh=result.get("body_zh"), error=None, body_hash=digest)
@@ -1666,22 +1667,22 @@ async def translator_loop():
             try:
                 with on_account(account):
                     await translate_job(message_id, mailbox, email_id)
-                state["claude_error"] = None
+                state["ai_error"] = None
                 log("translated", mailbox, email_id)
             except MessageGone:
                 # Moved by the triage job before we got to it; forget it so the next scan/open picks it up again.
                 cache.delete(message_id)
                 log("moved, dropped", mailbox, email_id)
-            except ClaudeUnavailable as e:
+            except AIUnavailable as e:
                 # Not the messages' fault: keep their retry budget, release the whole queue (the next scan or
                 # an open will re-queue them) and back off once instead of once per message.
                 for mid, *_ in [(message_id,), *jobs]:
                     cache.put(mid, status="failed", error=err_text(e))
                 jobs.clear()
                 queued.clear()
-                state["claude_error"] = err_text(e)
+                state["ai_error"] = err_text(e)
                 state["translating"] = None
-                log("claude unavailable", e)
+                log("ai unavailable", e)
                 await asyncio.sleep(60)
             except Exception as e:
                 attempts = (cache.get(message_id) or {}).get("attempts", 0) + 1
@@ -2131,17 +2132,17 @@ def our_mail() -> tuple[set[str], set[str], set[str]]:
 
 async def judge_mail(relation: str, content: dict) -> tuple[str, str] | None:
     """(kol / pitch / other, why in Chinese) for one mail, or None when the model gave no answer that counts.
-    ClaudeUnavailable (no AI at all right now) is raised: judge_many tells that apart from one mail gone wrong."""
+    AIUnavailable (no AI at all right now) is raised: judge_many tells that apart from one mail gone wrong."""
     seen = {k: strip_hidden(str(content.get(k) or "")) for k in ("sender", "subject", "body")}
     call_kind("judge")
     try:
-        result = await run_claude(spamvalve.JUDGE_SYSTEM.format(company=COMPANY),
+        result = await run_ai(spamvalve.JUDGE_SYSTEM.format(company=COMPANY),
                                   spamvalve.judge_text(secrets.token_hex(8), relation, seen), spamvalve.JUDGE_SCHEMA,
                                   TRANSLATE_MODEL, timeout=JUDGE_TIMEOUT)
-    except ClaudeUnavailable as e:
-        state["claude_error"] = err_text(e)
+    except AIUnavailable as e:
+        state["ai_error"] = err_text(e)
         raise
-    except ClaudeError as e:
+    except AIError as e:
         log("judge failed", content.get("email_id"), err_text(e))
         return None
     return spamvalve.clean_verdict(result)
@@ -2159,7 +2160,7 @@ async def judge_many(asks: list[tuple[str, dict]]) -> tuple[list[tuple[str, str]
         async with slots:
             try:
                 return await judge_mail(relation, content)
-            except ClaudeUnavailable as e:
+            except AIUnavailable as e:
                 if not down:
                     log("judge: AI unavailable", err_text(e))
                 down.append(True)
@@ -2956,10 +2957,10 @@ async def detect_language(text: str) -> tuple[str, str]:
     if not text.strip():
         return "en", "没有文字，用英文"
     try:
-        result = await run_claude(LANG_SYSTEM, text[:2000], LANG_SCHEMA, TRANSLATE_MODEL, timeout=90)
-    except ClaudeError as e:
-        if isinstance(e, ClaudeUnavailable):
-            state["claude_error"] = err_text(e)
+        result = await run_ai(LANG_SYSTEM, text[:2000], LANG_SCHEMA, TRANSLATE_MODEL, timeout=90)
+    except AIError as e:
+        if isinstance(e, AIUnavailable):
+            state["ai_error"] = err_text(e)
         return "en", f"语言识别失败，用英文：{err_text(e)}"
     code = str(result.get("language", "")).strip().lower()
     if re.fullmatch(r"[a-z]{2}([-_][a-z0-9]+)?", code):
@@ -3058,7 +3059,7 @@ async def offhours_email(emails: list[dict]):
         if period is None or autoreply.email_skip_reason(meta.get("sender"), meta.get("subject")):
             continue
         address = sender_address(meta["sender"])
-        if cfg.offhours_mode == "ai":  # nothing is sent: Claude drafts, the owner approves on the phone
+        if cfg.offhours_mode == "ai":  # nothing is sent: the AI drafts, the owner approves on the phone
             open_email_case(meta, address, period)
             continue
         if already_answered("email", address, period):
@@ -3201,7 +3202,7 @@ def answered_by_hand(ours: list[dict], received: datetime, address: str) -> bool
 
 # ---------------------------------------------------------------- off-hours AI replies, approved on the phone
 # With offhours_mode "ai" in autoreply.json, an off-hours KOL message gets no automatic text at all. It becomes a case
-# (mobile.py): Claude proposes strategies, the owner picks one on Telegram, reads the Chinese side-by-side, chats about
+# (mobile.py): the AI proposes strategies, the owner picks one on Telegram, reads the Chinese side-by-side, chats about
 # changes and confirms the send twice. Without an approval nothing ever goes out; the case waits in kol-mail.
 
 cases = mobile.Cases(DATA / "mobile.sqlite3", tz=autoreply.TZ)
@@ -3335,9 +3336,9 @@ async def wait_for_translation(case: dict):
 
 async def translate_chat(ctx: dict) -> str:
     try:
-        result = await run_claude(TRANSLATE_SYSTEM, f"Subject: Telegram\n\n{ctx['msg']['body']}", TRANSLATE_SCHEMA,
+        result = await run_ai(TRANSLATE_SYSTEM, f"Subject: Telegram\n\n{ctx['msg']['body']}", TRANSLATE_SCHEMA,
                                   TRANSLATE_MODEL, timeout=180)
-    except ClaudeError as e:
+    except AIError as e:
         log("telegram case translation failed", err_text(e))
         return ""
     return "" if result.get("is_chinese") else str(result.get("body_zh") or "")
@@ -4011,7 +4012,10 @@ async def api_mobile_token(request: Request):
     finally:
         await probe.close()
     changed = token != (mobile_cfg().get("telegram_bot_token") or "")
-    new = config.update(["mobile", "telegram_bot_token"], token)
+    try:  # the system's credential store, never settings.json
+        new = config.set_secret("mobile", "telegram_bot_token", token)
+    except (OSError, secretstore.SecretStoreError) as e:
+        return bad(f"令牌没存上：{err_text(e)}", 500)
     if changed:
         new = config.update(["mobile", "owner_chat_id"], 0)  # a new bot must be paired again
         cases.set_kv("tg_offset", "0")
@@ -4127,16 +4131,16 @@ async def api_feedback(request: Request):
 
 
 async def api_feedback_address(request: Request):
-    """The 设置 page's box for the robot address: shows where the address in use comes from (never the address
-    itself, only its last characters) and saves one into settings.json; an empty one falls back to the release's."""
+    """The 设置 page's box for the robot address: shows whether one is set (never the address itself, only its last
+    characters) and saves one into the system's credential store; an empty one removes it."""
     if request.method == "POST":
         body = await request.json()
         url = str(body.get("url") or "").strip()
         if url and not feedback.valid(url):
             return bad("反馈地址要是完整的 https:// 链接")
         try:
-            config.update(["feedback", "popo_webhook"], url)
-        except OSError as e:
+            config.set_secret("feedback", "popo_webhook", url)
+        except (OSError, secretstore.SecretStoreError) as e:
             return bad(f"反馈地址没保存上：{err_text(e)}", 500)
         CFG["feedback"]["popo_webhook"] = url
         apply_feedback_address()
@@ -4144,13 +4148,13 @@ async def api_feedback_address(request: Request):
         if FEEDBACK_OUTBOX.pending():
             await flush_feedback()
     url, source = feedback_address()
-    return JSONResponse({"source": source, "tail": url[-6:] if url else "", "waiting": FEEDBACK_OUTBOX.pending(),
+    return JSONResponse({"source": source, "tail": url[-4:] if url else "", "waiting": FEEDBACK_OUTBOX.pending(),
                          "error": feedback_why["error"] if FEEDBACK_OUTBOX.pending() else ""})
 
 
 # ---------------------------------------------------------------- automatic error reports (autoreport.py)
 
-ERROR_FIELDS = {"claude_error": "AI", "scan_error": "收信检查", "notify_error": "桌面通知", "sheet_error": "KOL 总表",
+ERROR_FIELDS = {"ai_error": "AI", "scan_error": "收信检查", "notify_error": "桌面通知", "sheet_error": "KOL 总表",
                 "autoreply_error": "自动回复设置", "telegram_error": "Telegram", "mobile_error": "手机审稿",
                 "mail_error": "邮箱连接", "update_error": "自动更新", "awake_error": "下班值守"}
 
@@ -4874,14 +4878,13 @@ def learn_role() -> str:
 
 
 async def learn_call(system: str, user: str, schema: dict, kind: str) -> dict:
-    """One call of the learning tasks: the draft tier, or the model settings.json names under learning.model."""
+    """One call of the learning tasks: the usual model, or the model settings.json names under learning.model."""
     call_kind(kind)
     role = str(learning_cfg().get("model") or "")
     if role and role not in llm.ROLES:  # a model id of its own
-        settings = llm.Settings(backend=AI.backend, models={DRAFT_MODEL: role}, claude_bin=AI.claude_bin,
-                                codemaker_bin=AI.codemaker_bin, workdir=AI.workdir)
+        settings = llm.Settings(backend=AI.backend, model=role, bins=AI.bins, workdir=AI.workdir)
         return await llm.complete(settings, system, user, schema, DRAFT_MODEL, 600, kind=kind)
-    return await run_claude(system, user, schema, learn_role(), timeout=600)
+    return await run_ai(system, user, schema, learn_role(), timeout=600)
 
 
 async def propose_update(says: str) -> int:
@@ -4924,7 +4927,7 @@ async def api_playbook_update(request: Request):
             cid = await propose_update(says)
     except ValueError as e:
         return bad(str(e))
-    except ClaudeError as e:
+    except AIError as e:
         return reply_error(e)
     return JSONResponse({"ok": True, "change": change_view(LEARN.change(cid), playbook_now())})
 
@@ -4986,7 +4989,7 @@ async def api_playbook_review(request: Request):
     try:
         with feed.working("thinking"):
             result = await review_playbook(manual=True)
-    except ClaudeError as e:
+    except AIError as e:
         return reply_error(e)
     return JSONResponse({"ok": True, **result})
 
@@ -5211,7 +5214,7 @@ async def learning_loop():
         await asyncio.sleep(LEARN_TICK)
         try:
             await learning_tick()
-        except ClaudeError as e:
+        except AIError as e:
             log("playbook review failed", err_text(e))
             LEARN.put("last_review", datetime.now().date().isoformat())  # tried today: not again every minute
         except Exception as e:  # noqa: BLE001  the learning never stops the app
@@ -5413,7 +5416,7 @@ async def owner_policy(says: str, reply_to: int | None = None):
     await tell_owner("收到，正在读手册找要改的地方…", reply_to=reply_to)
     try:
         cid = await propose_update(says.strip()[:2000])
-    except (ValueError, ClaudeError) as e:
+    except (ValueError, AIError) as e:
         await tell_owner(f"没改成：{err_text(e)}", reply_to=reply_to)
         return
     c = LEARN.change(cid)
@@ -5790,17 +5793,15 @@ AI_CHECK_SCHEMA = {"type": "object", "properties": {"ok": {"type": "string"}}, "
 
 
 async def api_ai_check(request: Request):
-    """One tiny call per role (translation and drafting use different models), so a logged-out CLI or one too old
-    for the drafting model shows up here instead of in the middle of a reply."""
-    async def one(role: str):
-        await run_claude('Answer with the JSON object {"ok": "ok"}.', "ping", AI_CHECK_SCHEMA, role, timeout=180)
-    results = await asyncio.gather(one(TRANSLATE_MODEL), one(DRAFT_MODEL), return_exceptions=True)
-    errors = [err_text(r) for r in results if isinstance(r, BaseException)]
-    if errors:
-        state["claude_error"] = errors[0]
-        return bad(errors[0], 502)
-    state["claude_error"] = None
-    return JSONResponse({"ok": True, "backend": AI.label(), "models": AI.models})
+    """One tiny call (every job uses the same model), so a logged-out CLI or one too old shows up here instead of in
+    the middle of a reply."""
+    try:
+        await run_ai('Answer with the JSON object {"ok": "ok"}.', "ping", AI_CHECK_SCHEMA, TRANSLATE_MODEL, timeout=180)
+    except AIError as e:
+        state["ai_error"] = err_text(e)
+        return bad(state["ai_error"], 502)
+    state["ai_error"] = None
+    return JSONResponse({"ok": True, "backend": AI.label(), "model": AI.model_label()})
 
 
 # ---------------------------------------------------------------- self-update (updater.py)
@@ -5880,7 +5881,7 @@ async def api_status(request: Request):
                           "mode": cfg.offhours_mode, "phone_paired": bool(current_bot() and owner_chat()),
                           "off_hours": cfg.schedule.off_period_start(datetime.now(autoreply.TZ)) is not None}
     tg_error = (state["telegram_error"] or tg.error) if cfg and cfg.telegram_enabled and telegram_session() else None
-    return JSONResponse({**state, "login_needed": False, "queue": len(jobs), "claude_bin": AI.binary(), "ai_backend": AI.label(),
+    return JSONResponse({**state, "login_needed": False, "queue": len(jobs), "ai_bin": AI.binary(), "ai_backend": AI.label(),
                          "feedback_ready": feedback_ready(), "setup_needed": not SETUP_DONE,
                          "sheet": {"mode": SHEET_MODE, "needs_map": SHEET_MODE == "mapped" and not sheet_enabled()},
                          "self_address": self_address(), "version": config.version(), "pid": os.getpid(), "dev": DEV,
@@ -7726,8 +7727,8 @@ async def backfill_loop():
 
 
 # ---------------------------------------------------------------- conversation summaries (v1.2)
-# One summary per person (their address) of every mail both ways, made in the background by the summary role (Sonnet
-# 5.5 at medium effort on Claude; the translate model on CodeMaker) from the texts in the mail store. A person is
+# One summary per person (their address) of every mail both ways, made in the background (medium effort) from the
+# texts in the mail store. A person is
 # queued when a mail with them is read or sent, waits SUMMARY_WAIT so a run of mails is summed up once, and the
 # queue runs one at a time, giving way while the owner's own AI calls run. Only people who wrote back are summed up.
 # Off with KOL_SUMMARY=0; it needs the mail store.
@@ -7863,7 +7864,7 @@ async def summarize(batch: list[dict], previous: dict | None) -> dict:
         parts.append(section(boundary, "PREVIOUS_SUMMARY", json.dumps(previous, ensure_ascii=False)))
     call_kind("summary")
     call_effort(SUMMARY_EFFORT)
-    result = await run_claude(convsummary.SYSTEM.format(owner=OWNER, company=COMPANY), user_message(boundary, parts),
+    result = await run_ai(convsummary.SYSTEM.format(owner=OWNER, company=COMPANY), user_message(boundary, parts),
                               convsummary.SCHEMA, SUMMARY_ROLE, timeout=240)
     return convsummary.clean(result)
 
@@ -7887,7 +7888,7 @@ async def make_summary(person: str) -> bool:
         todo, data = mails, None  # made again in full: something it covered has gone, or an earlier mail came in
     for start in range(0, len(todo), convsummary.BATCH_MAILS):
         data = await summarize(todo[start:start + convsummary.BATCH_MAILS], data)
-    await asyncio.to_thread(s.put_summary, account, person, data, [m["mid"] for m in mails], AI.models[SUMMARY_ROLE])
+    await asyncio.to_thread(s.put_summary, account, person, data, [m["mid"] for m in mails], AI.model or AI.backend)
     return True
 
 
@@ -7909,11 +7910,11 @@ async def summary_loop():
         try:
             with on_account(key[0]):
                 await make_summary(key[1])
-        except ClaudeUnavailable as e:
+        except AIUnavailable as e:
             log("summaries paused", err_text(e))
             summary_due[key] = time.time()  # kept: it runs when the AI is back
             await asyncio.sleep(SUMMARY_PAUSE)
-        except ClaudeError as e:  # its text may quote a model's answer: only the kind of error is logged
+        except AIError as e:  # its text may quote a model's answer: only the kind of error is logged
             log("summary failed", type(e).__name__)
             summary_failed_at[key] = time.time()
         except asyncio.CancelledError:
@@ -7975,6 +7976,47 @@ async def api_summary_redo(request: Request):
     summary_failed_at.pop((current_account.get(), person), None)  # asked by hand: tried again now
     queue_summary(person, front=True)
     return JSONResponse({"summary": await summary_view(person)})
+
+
+ASK_EFFORT = "low"  # a question about one conversation: answered quickly from its own mails
+
+
+async def api_summary_ask(request: Request):
+    """A question about the exchange with this person (v1.3), answered from this person's mails only (the texts on
+    this computer) plus this sitting's earlier questions. Nothing is stored: the page keeps the chat while it is open."""
+    body = await request.json()
+    person = str(body.get("person") or "").strip().lower()
+    question = str(body.get("question") or "").strip()
+    if not ADDRESS.fullmatch(person):
+        return bad("地址不对")
+    if not question:
+        return bad("问题是空的")
+    if len(question) > convsummary.QUESTION_MAX:
+        return bad(f"问题太长了，请控制在 {convsummary.QUESTION_MAX} 字以内")
+    if store() is None:
+        return bad("邮件库没开，问答用不了")
+    _, mails = await summary_gather(person)
+    if not mails:
+        return bad("这位联系人的邮件正文还没存到本机，稍后再问")
+    text, left_out = convsummary.ask_mails_text(mails)
+    boundary = secrets.token_hex(8)
+    parts = [section(boundary, "MAILS", text)]
+    earlier = convsummary.ask_history(body.get("history"))
+    if earlier:
+        parts.append(section(boundary, "EARLIER", json.dumps(earlier, ensure_ascii=False)))
+    parts.append(section(boundary, "QUESTION", question))
+    try:
+        call_kind("ask")
+        call_effort(ASK_EFFORT)
+        with feed.working("thinking"):
+            result = await run_ai(convsummary.ASK_SYSTEM.format(owner=OWNER, company=COMPANY),
+                                  user_message(boundary, parts), convsummary.ASK_SCHEMA, "ask", timeout=180)
+    except AIUnavailable as e:
+        state["ai_error"] = err_text(e)
+        return bad(err_text(e), 502)
+    except AIError as e:
+        return bad("AI 没答上来：" + err_text(e), 502)
+    return JSONResponse({**convsummary.clean_answer(result), "mails": len(mails) - left_out, "left_out": left_out})
 
 
 def sent_changed():
@@ -9108,16 +9150,51 @@ def inspect_content(path: Path, ext: str) -> tuple[str | None, str]:
     return inspect_zip(path, office=ext in OOXML_TYPES), ""
 
 
+def scan_dir() -> Path | None:
+    """Where a copy goes for Defender when the attachment's own path is not plain ASCII: on some Windows builds
+    MpCmdRun cuts its report short at the first non-ASCII character of the path it echoes, so "found no threats"
+    never comes and every file under a folder with a Chinese name looked like a failed scan (Windows 10 19045, 2026-12-05). None when
+    the temp folder's own path is not plain ASCII either."""
+    base = tempfile.gettempdir()
+    return Path(base) if base.isascii() else None
+
+
 async def defender_scan(path: Path) -> str | None:
     """None when Windows Defender found nothing; otherwise the reason to refuse. Judged from its own words, since its
-    exit code is 2 both for a threat and for a failed scan. The Mac build has nothing to call (see NOT_SCANNED)."""
+    exit code is 2 both for a threat and for a failed scan. The Mac build has nothing to call (see NOT_SCANNED).
+    A path with non-ASCII characters is scanned as a copy in a fresh folder under an ASCII temp path (see scan_dir),
+    removed again afterwards."""
     if MACOS:
         return None
     if not DEFENDER:
         return "找不到 Windows Defender，无法扫描"
+    if str(path).isascii():
+        return await defender_scan_file(path, path)
+    base = scan_dir()
+    if not base:
+        return "临时文件夹的路径里有非英文字符，没法做杀毒扫描，先不给下载"
+    try:
+        folder = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="kolmail-scan-", dir=str(base)))
+    except OSError as e:
+        return f"没能建临时文件夹做杀毒扫描：{err_text(e)}"
+    try:
+        copy = folder / ("file" + (path.suffix if path.suffix.isascii() else ""))
+        try:
+            await asyncio.to_thread(shutil.copyfile, path, copy)
+        except OSError as e:
+            if not path.exists():
+                return "Windows Defender 认定它是病毒，已经隔离"
+            return f"没能复制到临时文件夹做杀毒扫描：{err_text(e)}"
+        return await defender_scan_file(copy, path)
+    finally:
+        await asyncio.to_thread(shutil.rmtree, folder, True)
+
+
+async def defender_scan_file(target: Path, original: Path) -> str | None:
+    """defender_scan on `target`, which is `original` itself or its ASCII-path copy."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            DEFENDER, "-Scan", "-ScanType", "3", "-File", str(path), "-DisableRemediation",
+            DEFENDER, "-Scan", "-ScanType", "3", "-File", str(target), "-DisableRemediation",
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     except OSError as e:
         return f"杀毒扫描没能启动：{err_text(e)}"
@@ -9128,7 +9205,7 @@ async def defender_scan(path: Path) -> str | None:
         await proc.wait()
         return "杀毒扫描超时"
     text = (out or b"").decode("gbk", "replace")
-    if not path.exists():
+    if not target.exists() or not original.exists():
         return "Windows Defender 认定它是病毒，已经隔离"
     if re.search(r"found \d+ threats?", text, re.I) and not re.search(r"found no threats", text, re.I):
         return "Windows Defender 在里面发现了威胁"
@@ -9639,7 +9716,7 @@ async def read_visual(path: Path) -> dict:
             raise materials.Unreadable("扫描版 PDF，没有文字层，CodeMaker 后端读不了，请自己打开看")
         return {"what_zh": "PDF 文件（本地提取的文字，表格和图片里的数字可能缺失）", "transcript": text}
     call_kind("material")  # counted apart in the usage and timing logs (it was "other")
-    return await run_claude(materials.READ_SYSTEM, "Transcribe the attached file.", materials.READ_SCHEMA,
+    return await run_ai(materials.READ_SYSTEM, "Transcribe the attached file.", materials.READ_SCHEMA,
                             TRANSLATE_MODEL, timeout=200, files=[path])
 
 
@@ -9959,7 +10036,7 @@ async def propose_strategies(ctx: dict, notes: str) -> dict:
         parts.append(section(boundary, "OWNER_NOTES", notes))
     note_activity()
     call_kind("strategy")
-    result = await run_claude(system, user_message(boundary, parts), replyflow.STRATEGY_SCHEMA, DRAFT_MODEL, timeout=300)
+    result = await run_ai(system, user_message(boundary, parts), replyflow.STRATEGY_SCHEMA, DRAFT_MODEL, timeout=300)
     situation, options, recommended = replyflow.clean_options(result)
     return {"person_zh": replyflow.person_text(result), "situation_zh": situation, "options": options,
             "recommended": recommended}
@@ -10015,7 +10092,7 @@ async def write_draft(ctx: dict, *, mode: str = "draft", strategy: dict | None =
     parts.append(f"MODE: {('comply translate' if mode == 'translate' else 'comply') if fixing else mode}")
     note_activity()
     call_kind("rewrite" if fixing else "compose" if compose else "draft")
-    result = await run_claude(system, user_message(boundary, parts),
+    result = await run_ai(system, user_message(boundary, parts),
                               replyflow.COMPOSE_SCHEMA if compose else replyflow.DRAFT_SCHEMA, DRAFT_MODEL, timeout=300)
     reply, warnings = clean_reply(result["reply_body"], channel)
     lost = replyflow.lost_pictures(previous, reply) if previous else []
@@ -10041,7 +10118,7 @@ async def chat_about_draft(ctx: dict, previous: str, feedback: str, history: lis
              section(boundary, "PREVIOUS_DRAFT", previous), section(boundary, "OWNER_FEEDBACK", feedback)]
     note_activity()
     call_kind("chat")
-    result = await run_claude(system, user_message(boundary, parts), replyflow.CHAT_SCHEMA, DRAFT_MODEL, timeout=300)
+    result = await run_ai(system, user_message(boundary, parts), replyflow.CHAT_SCHEMA, DRAFT_MODEL, timeout=300)
     revised = str(result.get("revised_body") or "").strip()
     out = {"answer_zh": str(result.get("answer_zh") or "").strip(), "reply_body": "", "warnings": [],
            "needs_approval_zh": str(result.get("needs_approval_zh") or "").strip()}
@@ -10077,12 +10154,12 @@ def keep_paragraph(paragraph: str, zh: str) -> None:
 async def side_by_side(text: str, light: bool = False, again: bool = False) -> dict:
     """Paragraph-by-paragraph Chinese for exactly this text. ok is False when some paragraph could not be verified;
     those rows carry failed=True and no Chinese, so a copied original is never shown as the translation.
-    light: the text is a pure translation of the owner's Chinese (v1.2): on Claude its second try stays on the
-    translator (Sonnet) instead of the drafting model; CodeMaker keeps its usual two tries."""
+    light: the text is a pure translation of the owner's Chinese (v1.2). Both tries use the same model; the second
+    one at the model's own default effort."""
     paragraphs = replyflow.split_paragraphs(text)
     todo = [i for i, p in enumerate(paragraphs) if replyflow.needs_translation(p, SIGNATURE)]
     rows, bad_rows = [{"orig": p, "zh": p, "same": True} for p in paragraphs], []
-    retry = TRANSLATE_MODEL if light and AI.backend == "claude" else DRAFT_MODEL
+    retry = DRAFT_MODEL
     # A paragraph verified before (an earlier version of this draft) keeps its Chinese: a revision or a hand edit
     # sends only the paragraphs that changed. again: the owner asked for the whole side-by-side anew.
     reused = {} if again else {i: zh for i in todo if (zh := known_paragraph(paragraphs[i])) is not None}
@@ -10097,12 +10174,12 @@ async def side_by_side(text: str, light: bool = False, again: bool = False) -> d
             call_kind("backtranslate")
             call_effort(CHECK_EFFORT if attempt == 0 else None)  # the retry: the model's own default effort
             try:
-                result = await run_claude(replyflow.BACKTRANSLATE_SYSTEM, user, replyflow.PARAGRAPHS_SCHEMA, role,
+                result = await run_ai(replyflow.BACKTRANSLATE_SYSTEM, user, replyflow.PARAGRAPHS_SCHEMA, role,
                                           timeout=180)
                 zh = [str(x) for x in result.get("zh") or []]
-            except ClaudeUnavailable:
+            except AIUnavailable:
                 raise
-            except ClaudeError as e:
+            except AIError as e:
                 log("side-by-side failed", role, err_text(e))
                 zh = []
             fresh, bad_rows = replyflow.pair_up(paragraphs, todo, zh)
@@ -10135,9 +10212,8 @@ THEIR_EXCERPT = 800  # characters of the other side's latest words: enough to te
 
 
 def translate_role() -> str:
-    """Claude: the translator (Sonnet 5.5). CodeMaker: the model it used for this before, the drafting one (the
-    owner's decision of 2026-12-05: on CodeMaker, keep its default)."""
-    return TRANSLATE_MODEL if AI.backend == "claude" else DRAFT_MODEL
+    """The purpose a pure translation is booked under (one model does every job since 1.3)."""
+    return TRANSLATE_MODEL
 
 
 PURE_COMPLIANCE = {"checked": False, "ok": True, "skipped": "translate", "revisions": 0, "fixed": [], "broken": [],
@@ -10154,7 +10230,7 @@ async def translate_own(text: str, *, channel: str = "email", language: str = "a
     parts = replyflow.translate_sections(boundary, text, language, their_latest[:THEIR_EXCERPT], subject or "")
     note_activity()
     call_kind("translate_own")
-    result = await run_claude(system, user_message(boundary, parts),
+    result = await run_ai(system, user_message(boundary, parts),
                               replyflow.TRANSLATE_COMPOSE_SCHEMA if compose else replyflow.TRANSLATE_REPLY_SCHEMA,
                               translate_role(), timeout=180)
     reply, warnings = clean_reply(result["reply_body"], channel)
@@ -10256,7 +10332,7 @@ def start_checks(ctx: dict, draft: dict, *, mode: str, strategy: dict | None = N
                 shown["strategy_zh"] = draft["strategy_zh"]
             entry["result"] = {**shown, "pairs": pairs}
             entry["state"] = "done"
-        except ClaudeError as e:  # the side-by-side itself could not run: the draft stays, unsendable as it is
+        except AIError as e:  # the side-by-side itself could not run: the draft stays, unsendable as it is
             log("draft checks failed", err_text(e))
             entry["error"], entry["state"] = err_text(e), "failed"
         except Exception as e:  # noqa: BLE001
@@ -10295,7 +10371,7 @@ async def quick_draft(ctx: dict, notes: str = "") -> dict:
         parts.append(section(boundary, "OWNER_NOTES", notes))
     note_activity()
     call_kind("quick")
-    result = await run_claude(system, user_message(boundary, parts), replyflow.QUICK_SCHEMA, DRAFT_MODEL, timeout=300)
+    result = await run_ai(system, user_message(boundary, parts), replyflow.QUICK_SCHEMA, DRAFT_MODEL, timeout=300)
     reply, warnings = clean_reply(result["reply_body"], channel)
     return {"reply_language": result.get("reply_language", ""), "reply_body": reply,
             "notes_zh": result.get("notes_zh", ""), "strategy_zh": str(result.get("strategy_zh") or "").strip()[:800],
@@ -10324,7 +10400,7 @@ async def api_reply_recheck(request: Request):
         else:
             _, ctx = await reply_context(body)
             ctx = with_recipients(ctx, body)
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     draft = {"reply_language": str(body.get("language") or "")[:40], "reply_body": text, "notes_zh": "",
              "needs_approval_zh": "", "warnings": []}
@@ -10353,7 +10429,7 @@ async def owner_check(owner: list[str], body: str, zh: str,
                                    section(boundary, "DRAFT", body), section(boundary, "DRAFT_ZH", zh),
                                    section(boundary, "FLAGS", json.dumps(items, ensure_ascii=False))])
     call_kind("owner_check")
-    result = await run_claude(system, user, replyflow.OWNER_CHECK_SCHEMA, DRAFT_MODEL, timeout=180)
+    result = await run_ai(system, user, replyflow.OWNER_CHECK_SCHEMA, DRAFT_MODEL, timeout=180)
     return replyflow.owner_verdict(result, {v.rule for v in flags})
 
 
@@ -10404,7 +10480,7 @@ async def enforce_rules(ctx: dict, draft: dict, *, mode: str = "draft", strategy
             flags = [v for v in broken if v.check not in SUPERSEDED_BY_OWNER_CHECK]
             try:
                 allowed, missed = await owner_check(owner, draft["reply_body"], zh, flags)
-            except ClaudeError as e:
+            except AIError as e:
                 log("owner check failed", err_text(e))
                 warnings.append(f"核对“是否照你的意见改”时出错（{err_text(e)}），这版没有自动改写")
                 held, broken = broken, []
@@ -10423,7 +10499,7 @@ async def enforce_rules(ctx: dict, draft: dict, *, mode: str = "draft", strategy
                                           previous=draft["reply_body"], broken=compliance.revision_brief(broken),
                                           history=history, missed=missed, boundary=boundary)
             rewritten_pairs = await side_by_side(rewritten["reply_body"])
-        except ClaudeError as e:
+        except AIError as e:
             log("compliance rewrite failed", err_text(e))
             warnings.append(f"合规自动改写失败（{err_text(e)}），下面是改写前的版本")
             break
@@ -10479,7 +10555,7 @@ async def api_reply_strategies(request: Request):
         token, ctx = await reply_context(body)
         with feed.working("thinking"):
             result = await propose_strategies(with_recipients(ctx, body), (body.get("notes") or "").strip())
-    except (ReplyRefused, OSError, ClaudeError) as e:
+    except (ReplyRefused, OSError, AIError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token, "to": ctx["kol"], "reply_subject": ctx["subject"], **result})
 
@@ -10513,7 +10589,7 @@ async def api_reply_draft(request: Request):
         with feed.working("thinking"):
             draft, pairs = await checked_draft(ctx, mode=mode, strategy=strategy, notes=notes,
                                                previous=previous, feedback=feedback, history=history)
-    except (ReplyRefused, OSError, ClaudeError) as e:
+    except (ReplyRefused, OSError, AIError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token, "to": ctx["kol"], "reply_subject": ctx["subject"], **draft, "pairs": pairs})
 
@@ -10528,7 +10604,7 @@ async def api_reply_quick(request: Request):
         with feed.working("thinking"):
             draft = await quick_draft(ctx, notes)
         check = start_checks(ctx, draft, mode="draft", notes=notes, boundary=draft["boundary"])
-    except (ReplyRefused, OSError, ClaudeError) as e:
+    except (ReplyRefused, OSError, AIError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token, "to": ctx["kol"], "reply_subject": ctx["subject"], **staged(draft, check)})
 
@@ -10541,7 +10617,7 @@ async def api_reply_prepare(request: Request):
         return bad("这个文件夹里的邮件不提前读")  # no AI reading of attachments for junk nobody means to answer
     try:
         token, _ = await reply_context(body)
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token})
 
@@ -10551,7 +10627,7 @@ async def api_chat_prepare(request: Request):
     body = await request.json()
     try:
         token, _ = await chat_context(chat_key(body.get("key")), str(body.get("ctx") or ""))
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token})
 
@@ -10564,7 +10640,7 @@ async def pure_reply_translation(body: dict, notes: str) -> JSONResponse:
         target = await translate_reply_target(mailbox, email_id)
         with feed.working("thinking"):
             draft = await translate_own(notes, language=target["language"], their_latest=target["their_latest"])
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     # the context token of the panel stays as it was: a revision gathers the whole context when it needs it
     return JSONResponse({"ctx": str(body.get("ctx") or ""), "to": target["kol"], "reply_subject": target["subject"],
@@ -10579,7 +10655,7 @@ async def api_reply_pairs(request: Request):
     try:
         return JSONResponse(await side_by_side(text, light=body.get("mode") == "translate",
                                                again=body.get("again") is True))
-    except ClaudeError as e:
+    except AIError as e:
         return reply_error(e)
 
 
@@ -10594,13 +10670,13 @@ async def rewrite_paragraphs(text: str, edits: list[dict], language: str) -> lis
     user = user_message(boundary, [section(boundary, "EMAIL", text), section(boundary, "LANGUAGE", language),
                                    section(boundary, "EDITS", json.dumps(items, ensure_ascii=False))])
     call_kind("zhedit")
-    result = await run_claude(system, user, replyflow.ZH_EDIT_SCHEMA, DRAFT_MODEL, timeout=240)
+    result = await run_ai(system, user, replyflow.ZH_EDIT_SCHEMA, DRAFT_MODEL, timeout=240)
     new = [strip_hidden(str(p)).strip() for p in llm.scrub(result.get("paragraphs") or [])]
     if len(new) != len(edits) or not all(new):
-        raise ClaudeError("AI 没有按段返回改好的原文，再试一次")
+        raise AIError("AI 没有按段返回改好的原文，再试一次")
     for e, p in zip(edits, new):
         if llm.looks_chinese(p) and not llm.looks_chinese(e["original"]):
-            raise ClaudeError("AI 把原文改成了中文，再试一次")
+            raise AIError("AI 把原文改成了中文，再试一次")
     return new
 
 
@@ -10638,7 +10714,7 @@ async def api_reply_zhedit(request: Request):
             if not new_text.strip():
                 return bad("每一段都删掉的话就没有正文了")
             pairs = await side_by_side(new_text)
-    except ClaudeError as e:
+    except AIError as e:
         return reply_error(e)
     log("paragraphs rewritten from Chinese", len(edits), "dropped", len(drops))
     warnings = []
@@ -10687,7 +10763,7 @@ async def api_compose_draft(request: Request):
             # the subject that will show in the field: the owner's own, or the one the model wrote
             subject = ctx["subject"] or draft.get("subject") or ""
             subject_zh, subject_ok = await subject_side_by_side(subject)
-    except (ReplyRefused, OSError, ClaudeError) as e:
+    except (ReplyRefused, OSError, AIError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token, "to": ctx["to"], "cc": ctx["cc"], "known": bool(ctx["earlier"] or ctx["ours"]),
                          **draft, "subject": subject, "subject_zh": subject_zh, "subject_ok": subject_ok,
@@ -10710,7 +10786,7 @@ async def pure_compose_translation(body: dict, notes: str) -> JSONResponse:
         latest = await latest_words_from(to[0]) if language == "auto" else ""
         with feed.working("thinking"):
             draft = await translate_own(notes, language=language, their_latest=latest, subject=subject)
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": str(body.get("ctx") or ""), "to": to, "cc": [a for a in cc if a not in to],
                          "known": bool(latest), **draft, "subject_zh": "", "subject_ok": False, "pairs": None})
@@ -11249,10 +11325,9 @@ async def api_forward_translate(request: Request):
     try:
         call_kind("forward")
         with feed.working("thinking"):
-            # Claude: the translator (it was the drafting model before v1.2); CodeMaker keeps its drafting model
-            result = await run_claude(FORWARD_TRANSLATE_SYSTEM, user, FORWARD_TRANSLATE_SCHEMA, translate_role(),
+            result = await run_ai(FORWARD_TRANSLATE_SYSTEM, user, FORWARD_TRANSLATE_SCHEMA, translate_role(),
                                       timeout=180)
-    except ClaudeError as e:
+    except AIError as e:
         return reply_error(e)
     out = strip_hidden(str(result.get("text") or "")).strip()
     if not out:
@@ -11280,7 +11355,8 @@ TG_SYNC_HISTORY = 30     # messages read of a chat
 CHAT_CONTEXT_MSGS = 80   # messages of a chat a draft sees
 CHAT_TRANSLATE_BATCH = 40
 CHAT_SEND_GAP = (2.5, 4.5)  # seconds between the parts of one Telegram reply, varied like a person typing
-EXT_TOKEN_FILE = DATA / "ext_token"
+EXT_TOKEN_FILE = DATA / "ext_token"  # before 1.3; now only read until config.migrate_secrets moved it
+EXT_TOKEN_SECRET = "ext_token"
 EXT_ORIGINS = ("chrome-extension://", "moz-extension://", "extension://")
 EXT_MAX_MESSAGES = 80
 EXT_FEED_CONVS = 20       # DMs in one feed call of the extension
@@ -11350,7 +11426,7 @@ AUTOLINK_RECENT = timedelta(hours=1)  # what a chat linked by its 聊天账号 b
 
 
 def chat_autolink(key: str):
-    """A chat whose account KOL总表 already lists (聊天账号, written by the owner, a Claude session or an earlier link)
+    """A chat whose account KOL总表 already lists (聊天账号, written by the owner, another tool or an earlier link)
     is linked without asking. Its older messages were recorded by whoever wrote that account in, so only the last
     hour's go to 沟通记录."""
     conv = CHATS.conv(key)
@@ -11378,7 +11454,7 @@ def sheet_time(value) -> datetime | None:
 
 
 async def chat_catch_up(key: str):
-    """A linked chat's messages after the newest 沟通记录 row of this KOL in this channel (written by a Claude session,
+    """A linked chat's messages after the newest 沟通记录 row of this KOL in this channel (written by another tool,
     by hand or by us) go to the sheet; everything up to that row is already there. Without such a row only the last
     hour is written. Rows KOL Mail wrote itself carry message ids, so writing one twice changes nothing."""
     conv = CHATS.conv(key)
@@ -11515,7 +11591,7 @@ async def chat_record(key: str):
         if todo:
             try:
                 await chat_translate(key, todo)
-            except ClaudeError as e:  # the row goes in anyway, in the original language
+            except AIError as e:  # the row goes in anyway, in the original language
                 log("chat translation failed", key, err_text(e))
         if notes:
             try:
@@ -12123,7 +12199,7 @@ async def chat_translate(key: str, msgs: list[dict]) -> int:
                                                                                     ensure_ascii=False))])
         call_kind("chat_translate")
         call_effort(TRANSLATE_EFFORT)
-        result = await run_claude(replyflow.BACKTRANSLATE_SYSTEM, user, replyflow.PARAGRAPHS_SCHEMA, TRANSLATE_MODEL,
+        result = await run_ai(replyflow.BACKTRANSLATE_SYSTEM, user, replyflow.PARAGRAPHS_SCHEMA, TRANSLATE_MODEL,
                                   timeout=180)
         zh = [str(x) for x in llm.scrub(result.get("zh") or [])]
         if len(zh) != len(part):
@@ -12336,7 +12412,7 @@ async def api_chat_translate(request: Request):
         key = chat_key(body.get("key"))
         with feed.working("translating"):
             done = await chat_translate(key, CHATS.messages(key, 60))
-    except (ReplyRefused, ClaudeError) as e:
+    except (ReplyRefused, AIError) as e:
         return reply_error(e)
     return JSONResponse({"ok": True, "translated": done,
                          "messages": [msg_view(m) for m in CHATS.messages(key, 60)]})
@@ -12390,7 +12466,7 @@ async def api_chat_link(request: Request):
     conv = CHATS.conv(key)
     token = chats.peer_token(conv)
     if token and row["id"] and SHEET_MODE == "legacy" and sheet_enabled():
-        # The row learns this account (聊天账号), so Claude sessions and the triage task find it too. Queued as it is:
+        # The row learns this account (聊天账号), so other tools and the triage task find it too. Queued as it is:
         # sheet_post stamps a time, which kol.py refuses in an upsert.
         sheet_ops.append({"op": "upsert", "id": row["id"], "chat": token, "create": False,
                           "source": "KOL Mail 私信关联"})
@@ -12471,7 +12547,7 @@ async def gather_chat_context(key: str) -> dict:
     theirs = [m for m in msgs if not m["out"]]
     if not theirs:
         raise ReplyRefused("对方还没发过消息，先在聊天软件里打个招呼")
-    with contextlib.suppress(ClaudeError):
+    with contextlib.suppress(AIError):
         await chat_translate(key, theirs[-20:])
     # One snapshot from here on: the draft's text, its newest and newest_in (what api_chat_send checks against)
     msgs = CHATS.messages(key, CHAT_CONTEXT_MSGS)
@@ -12542,7 +12618,7 @@ async def api_chat_strategies(request: Request):
         token, ctx = await chat_context(key, str(body.get("ctx") or ""))
         with feed.working("thinking"):
             result = await propose_strategies(ctx, (body.get("notes") or "").strip())
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token, **result})
 
@@ -12575,7 +12651,7 @@ async def api_chat_draft(request: Request):
         with feed.working("thinking"):
             draft, pairs = await checked_draft(ctx, mode=mode, strategy=strategy, notes=notes, previous=previous,
                                                feedback=feedback, history=history)
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     # newest: the last message the draft saw, either side; sending checks nothing came in or went out since
     return JSONResponse({"ctx": token, "newest": ctx["newest"], **draft, "pairs": pairs})
@@ -12591,7 +12667,7 @@ async def api_chat_quick(request: Request):
         with feed.working("thinking"):
             draft = await quick_draft(ctx, notes)
         check = start_checks(ctx, draft, mode="draft", notes=notes, boundary=draft["boundary"])
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     return JSONResponse({"ctx": token, "newest": ctx["newest"], **staged(draft, check)})
 
@@ -12609,7 +12685,7 @@ async def pure_chat_translation(body: dict, notes: str) -> JSONResponse:
         latest = "\n".join(m.get("text") or "" for m in theirs[-5:])[-THEIR_EXCERPT:]  # their newest words
         with feed.working("thinking"):
             draft = await translate_own(notes, channel="telegram", their_latest=latest)
-    except (ReplyRefused, OSError, ClaudeError, MailError) as e:
+    except (ReplyRefused, OSError, AIError, MailError) as e:
         return reply_error(e)
     # newest: what api_chat_send checks the conversation against, as for any draft
     return JSONResponse({"ctx": str(body.get("ctx") or ""), "newest": msgs[-1]["id"], **draft, "pairs": None})
@@ -12716,26 +12792,38 @@ async def api_chat_send(request: Request):
 
 
 def ext_token() -> str:
-    """The Discord extension's key to /ext/: made on first use, shown in 设置 → 私信渠道 for pasting once."""
+    """The Discord extension's key to /ext/: made on first use, shown in 设置 → 私信渠道 for pasting once. Kept in
+    the system's credential store (EXT_TOKEN_SECRET); EXT_TOKEN_FILE is only read while it has not moved there
+    (config.migrate_secrets). A new key the store cannot take works until the app restarts and is logged."""
     if ext_token_cache:
         return ext_token_cache[0]
     token = ""
-    with contextlib.suppress(OSError):
-        token = EXT_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        token = secretstore.get(EXT_TOKEN_SECRET).strip()
+    except (secretstore.SecretStoreError, OSError) as e:
+        log("ext token: credential store unreadable", type(e).__name__)
+    if not token:
+        with contextlib.suppress(OSError):
+            token = EXT_TOKEN_FILE.read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         token = secrets.token_hex(16)
-        save_ext_token(token)
+        try:
+            save_ext_token(token)
+        except OSError as e:
+            log("ext token not stored:", err_text(e))
     ext_token_cache[:] = [token]
     return token
 
 
 def save_ext_token(token: str):
-    EXT_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = EXT_TOKEN_FILE.with_suffix(".tmp")
-    tmp.write_text(token, encoding="utf-8")
-    if os.name != "nt":  # this user only (Windows keeps the profile folder private)
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, EXT_TOKEN_FILE)
+    """Into the system's credential store, never a file (OSError when the store cannot take it); a plain-text file
+    an older version left goes."""
+    try:
+        secretstore.put(EXT_TOKEN_SECRET, token)
+    except secretstore.SecretStoreError as e:
+        raise OSError(f"系统的凭据存储用不了：{e}") from None
+    with contextlib.suppress(OSError):
+        EXT_TOKEN_FILE.unlink(missing_ok=True)
 
 
 def discord_auto() -> bool:
@@ -13000,8 +13088,9 @@ todo_found: dict = {"at": -1e9, "path": None}
 
 
 def todo_command() -> list[str]:
-    """What settings.json names; when it names nothing and todo.auto is on (the default), the butler (I have ADHD
-    Agent) if it is cloned into one of butlerkeeper's places, run with this Python. Nothing in a dev copy."""
+    """What settings.json names; when it names nothing and todo.auto is on (off by default since 1.3), the butler
+    (I have ADHD Agent) if it is cloned into one of butlerkeeper's places, run with this Python. Nothing in a dev
+    copy."""
     if DEV:
         return []
     todo = CFG.get("todo") or {}
@@ -13044,7 +13133,8 @@ def todo_keep(butler: Path) -> dict:
     first = butlerkeeper.doctor(butler)
     state["version"] = str(first.get("version") or "")
     todo_keeper.update(public=state["public"], version=state["version"])
-    if state["public"] and CFG["update"].get("enabled", True):
+    # 1.3: off unless settings.json says todo.auto_update true: KOL Mail never brings in code nobody asked for
+    if state["public"] and CFG["update"].get("enabled", True) and (CFG.get("todo") or {}).get("auto_update") is True:
         state["update"] = butlerkeeper.update(butler, state["version"])
         if state["update"]["status"] == "error":
             todo_report("自动更新", state["update"]["error"])
@@ -13364,6 +13454,7 @@ routes = [
     Route("/api/kol/locate", api_kol_locate),
     Route("/api/summary", api_summary),
     Route("/api/summary/redo", api_summary_redo, methods=["POST"]),
+    Route("/api/summary/ask", api_summary_ask, methods=["POST"]),
     Route("/api/accounts", api_accounts),
     Route("/api/accounts/add", api_accounts_add, methods=["POST"]),
     Route("/api/accounts/remove", api_accounts_remove, methods=["POST"]),

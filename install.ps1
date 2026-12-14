@@ -8,12 +8,13 @@
 # 维护者在本机试装时加 -Source <源码目录> -Dir <别的目录> -NoService，
 # 这样不注册开机任务、不放桌面图标、不启动服务（真服务会在下班时间自动回信）。
 #
-# 做的事：找到或安装 Python，下载最新版 KOL Mail，装依赖，配置 AI（Claude Code 或 CodeMaker），注册开机自动启动的
+# 做的事：找到或安装 Python，下载最新版 KOL Mail，装依赖，连接 AI（CodeMaker），注册开机自动启动的
 # 后台任务，在桌面放一个“KOL Mail”图标。邮箱在装好后打开的网页登录页里登录。重复运行是安全的，已有的设置会保留；
 # 已配好的邮箱密码不对时，会弹一个小窗口重新输入（可以 Ctrl+V 粘贴），经标准输入直接交给邮件组件存进 Windows
 # 凭据管理器，这个脚本不显示、不保存，也不把它放进命令行。
 # 带上 -GoogleClientId 和 -GoogleClientSecret（Google Cloud 里“桌面应用”类型的 OAuth 客户端），同事就能在
-# 设置 → KOL 总表 里连自己的 Google 表格。
+# 设置 → KOL 总表 里连自己的 Google 表格。客户端 ID 写进设置；客户端密钥和反馈地址（-Feedback）由程序自带的
+# secretstore.py 存进 Windows 凭据管理器，不写进任何文件。
 
 param(
     [string]$Repo = "",
@@ -45,8 +46,8 @@ function Say($text) {
 function Warn($text) { Write-Host $text -ForegroundColor Yellow; Note $text }
 
 # 出了问题自动发到维护者的 POPO 反馈群（和页面上“反馈”按钮同一个机器人，消息里必须有 KOL Mail 这个关键词）：
-# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 -Feedback，重装时也读旧设置里的，都没有就用版本自带的
-# （feedback_address.json，发版时写进去）。发不出去不影响安装。CI（GitHub Actions 等）上的安装是测试，不发。
+# 安装失败，以及装完了但 AI、邮箱用不了。地址来自 -Feedback；没带时用旧安装的设置里还留着的（程序还没把它挪进
+# 凭据管理器的老安装），都没有就不发。发不出去不影响安装。CI（GitHub Actions 等）上的安装是测试，不发。
 function Send-Problem($where, $message, $detail = "") {
     if ("$env:GITHUB_ACTIONS" -eq "true" -or "$env:CI".Trim() -in @("1", "true", "yes")) { return }
     try {
@@ -55,11 +56,6 @@ function Send-Problem($where, $message, $detail = "") {
         if (-not $url -and (Test-Path $settingsFile)) {
             $s = Get-Content -Raw -Encoding UTF8 $settingsFile | ConvertFrom-Json
             if ((Has $s "feedback") -and (Has $s.feedback "popo_webhook")) { $url = "$($s.feedback.popo_webhook)" }
-        }
-        $shippedFile = Join-Path $Dir "app\feedback_address.json"
-        if (-not $url -and (Test-Path $shippedFile)) {
-            $f = Get-Content -Raw -Encoding UTF8 $shippedFile | ConvertFrom-Json
-            if (Has $f "popo_webhook") { $url = "$($f.popo_webhook)" }
         }
         if ("$url" -notmatch '^(https://|http://127\.0\.0\.1[:/])') { return }  # loopback: the tests' stand-in
         # pip or a mail test can say a lot, and the robot cuts long messages off
@@ -175,16 +171,17 @@ function Join-NativeArgs([string[]]$items) {
     }) -join " "
 }
 
-# 把密码（每行一个）经标准输入交给邮件组件，不经过命令行参数，两头都按 UTF-8（不带 BOM）。以前交给 PowerShell 的管道写，
-# 5.1 不认改过的 $OutputEncoding，非英文字符变成 ?；.NET 启动子进程时还会按控制台输入编码先写一个 BOM（U+FEFF），
-# 在 chcp 65001 的窗口里那就是带 BOM 的 UTF-8，第一行密码开头多一个看不见的字符。存进去的密码和真密码对不上，
-# 服务器只会回“Authentication or provider policy rejected”。所以这里临时把控制台输入编码换成不带 BOM 的 UTF-8，
-# 自己写标准输入。
-function Invoke-McpWithSecret([string[]]$secrets, [string[]]$arguments) {
+# 把密码、密钥（每行一个）经标准输入交给一个程序，不经过命令行参数，两头都按 UTF-8（不带 BOM）。以前交给 PowerShell
+# 的管道写，5.1 不认改过的 $OutputEncoding，非英文字符变成 ?；.NET 启动子进程时还会按控制台输入编码先写一个 BOM
+# （U+FEFF），在 chcp 65001 的窗口里那就是带 BOM 的 UTF-8，第一行密码开头多一个看不见的字符。存进去的密码和真密码
+# 对不上，服务器只会回“Authentication or provider policy rejected”。所以这里临时把控制台输入编码换成不带 BOM 的
+# UTF-8，自己写标准输入。
+function Invoke-WithSecret([string]$exe, [string[]]$secrets, [string[]]$arguments, [string]$workdir = "") {
     $utf8 = New-Object Text.UTF8Encoding $false
     $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = $Mcp
+    $psi.FileName = $exe
     $psi.Arguments = Join-NativeArgs $arguments
+    if ($workdir) { $psi.WorkingDirectory = $workdir }
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -209,6 +206,23 @@ function Invoke-McpWithSecret([string[]]$secrets, [string[]]$arguments) {
     } finally {
         $p.Dispose()
     }
+}
+function Invoke-McpWithSecret([string[]]$secrets, [string[]]$arguments) { Invoke-WithSecret $Mcp $secrets $arguments }
+
+# 反馈地址、Google 客户端密钥这类密钥交给程序自带的 secretstore.py，存进 Windows 凭据管理器（值走标准输入，不进
+# 命令行，也不写进任何文件）。数据目录用默认的 app\data，和后台服务一样，所以不设 KOL_MAIL_DATA。
+# 存好了什么也不返回，没存进去返回原因。
+function Save-Secret([string]$name, [string]$value) {
+    $store = Join-Path $App "secretstore.py"
+    if (-not (Test-Path $store)) { return "这个版本的 KOL Mail 没有 secretstore.py" }
+    $r = Invoke-WithSecret $Py @($value) @("-I", $store, "set", $name) $App
+    if ($r.Code -ne 0) { return "$(if ($r.Out) { $r.Out } else { "退出码 $($r.Code)" })" }
+}
+function Test-Secret([string]$name) {
+    $store = Join-Path $App "secretstore.py"
+    if (-not (Test-Path $store)) { return $false }
+    $r = Run-Native { & $Py -I $store has $name }
+    return ($r.Code -eq 0) -and ($r.Out -match "(?m)^yes\s*$")
 }
 
 # 测收信和发信，返回没通过的那些（"收信：<邮件组件的一行说明>"）；都通过时什么也不返回。
@@ -464,28 +478,18 @@ if ($rev -and ($needSend -or $needAtt -or $needRecipients)) {
 
 # ---------------------------------------------------------------- 5. AI
 Say "[5/8] 连接 AI…"
-$cm = Join-Path $env:USERPROFILE ".codemaker\bin\codemaker.exe"
-$claude = (Get-Command claude -ErrorAction SilentlyContinue).Source
-$haveCm = (Test-Path $cm) -or [bool](Get-Command codemaker -ErrorAction SilentlyContinue)
-$default = if ((Has $old "llm") -and (Has $old.llm "backend")) { $old.llm.backend } elseif ($haveCm) { "codemaker" } else { "claude" }
-Say ("  检测到：" + ($(if ($haveCm) { "CodeMaker " } else { "" }) + $(if ($claude) { "Claude Code" } else { "" })))
-$backend = ""
-while ($backend -ne "codemaker" -and $backend -ne "claude") { $backend = (Ask "用哪个 AI？输入 codemaker 或 claude" $default).ToLower() }
+$backend = "codemaker"  # KOL Mail 只用 CodeMaker
+if ((Has $old "llm") -and (Has $old.llm "backend") -and "$($old.llm.backend)" -ne $backend) {
+    Say "  KOL Mail 现在统一用 CodeMaker，你的 AI 设置会改成 CodeMaker。"
+}
 
-# 用刚装好的这版 KOL Mail 自己的 llm.py 来检测：找命令行、看版本、用翻译和起草两个模型各真调一次。
+# 用刚装好的这版 KOL Mail 自己的 llm.py 来检测：找命令行、看版本、真调一次模型（模型由 llm.py 自己选）。
 # 新旧版本的 llm.py 都能这样用，所以这个脚本（总是从 main 下载）也能装旧版程序。
-$ClaudeMin = [version]"2.1.280"  # 起草默认用的 Opus 5.5 要求的最低 Claude Code 版本
-$script:ClaudeBin = ""           # 这次装的原生 Claude Code，或者验证通过的那个；写进设置，后台服务就用同一个
-$script:CodemakerBin = ""
+$script:CodemakerBin = ""        # 验证通过的那个命令行；写进设置，后台服务就用同一个
 $script:LoginOpened = $false
-# CodeMaker 没有 Claude 模型。旧版程序（v0.1.1 及以前）给 CodeMaker 的默认还是 Claude 模型，这里替它定下来
-$CmModels = [ordered]@{ translate = "gpt-5.6-terra"; draft = "gpt-6.1-sol" }
-$appDefaultsCm = [bool](Select-String -Quiet -SimpleMatch -Pattern 'gpt-6.1-sol' -LiteralPath (Join-Path $App "llm.py"))
-$oldModels = (Has $old "llm") -and (Has $old.llm "models") -and @($old.llm.models.PSObject.Properties).Count
-$pinCmModels = ($backend -eq "codemaker") -and -not $appDefaultsCm -and -not $oldModels
 $AiCheck = Join-Path $env:TEMP ("kolmail-aicheck-" + [guid]::NewGuid().ToString("N") + ".py")
 $aiCheckCode = @'
-import asyncio, json, os, subprocess, sys, tempfile, threading
+import asyncio, inspect, json, os, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 
@@ -494,27 +498,36 @@ def watchdog():  # whatever hangs, the installer gets an answer and the colleagu
     os._exit(1)
 
 
-# The slowest honest run: two model lookups (120 s) and two calls (180 s). A daemon thread: a normal exit must never
-# wait for it (it did in v0.3.1: every "version" check sat out the 11 minutes and then read as "CodeMaker not found").
+# The slowest honest run (an older app tries two models): two model lookups (120 s) and two calls (180 s). A daemon
+# thread: a normal exit must never wait for it (it did in v0.3.1: every "version" check sat out the 11 minutes and
+# then read as "CodeMaker not found").
 _dog = threading.Timer(660, watchdog)
 _dog.daemon = True
 _dog.start()
 
 app, backend, mode = sys.argv[1], sys.argv[2], sys.argv[3]
-claude_bin = sys.argv[4] if len(sys.argv) > 4 else ""
 sys.path.insert(0, app)
 import llm
 
 llm_cfg = {}
 try:
     llm_cfg = json.loads((Path(app) / "data" / "settings.json").read_text(encoding="utf-8-sig")).get("llm") or {}
-except (OSError, ValueError):
+except (OSError, ValueError, AttributeError):
     pass
-s = llm.Settings(backend=backend, models=llm_cfg.get("models") or {},
-                 claude_bin=claude_bin or llm_cfg.get("claude_bin") or "",
-                 codemaker_bin=llm_cfg.get("codemaker_bin") or "",
-                 workdir=Path(tempfile.gettempdir()) / "kol-mail-install-check")
-out = {"binary": s.binary(), "models": s.models, "errors": []}
+if not isinstance(llm_cfg, dict):
+    llm_cfg = {}
+workdir = Path(tempfile.gettempdir()) / "kol-mail-install-check"
+binary = str(llm_cfg.get("codemaker_bin") or "")
+if "bins" in inspect.signature(llm.Settings).parameters:  # newer apps: one model for every job, "" = llm.py picks
+    s = llm.Settings(backend=backend, model=str(llm_cfg.get("model") or ""), bins={backend: binary}, workdir=workdir)
+else:  # older apps: a model per role, the app's own defaults (the installer pins none)
+    s = llm.Settings(backend=backend, models={}, codemaker_bin=binary, workdir=workdir)
+models = dict(s.models)
+roles = []  # one call per distinct model: once on newer apps, translate and draft on older ones
+for role in llm.ROLES:
+    if models.get(role) not in [models.get(r) for r in roles]:
+        roles.append(role)
+out = {"binary": s.binary(), "model": " / ".join(models.get(r) or "自动选最新模型" for r in roles), "errors": []}
 if mode == "version":
     if out["binary"]:
         try:
@@ -525,13 +538,14 @@ if mode == "version":
     print(json.dumps(out), flush=True)
     os._exit(0)
 schema = {"type": "object", "properties": {"ok": {"type": "string"}}, "required": ["ok"]}
-for role in llm.ROLES:
+for role in roles:
+    name = models.get(role) or "CodeMaker"
     try:
         asyncio.run(llm.complete(s, 'Answer with the JSON object {"ok": "ok"}.', "ping", schema, role, 180))
     except llm.LLMUnavailable as e:
-        out["errors"].append(["unavailable", f"{s.models[role]}: {e}"])
+        out["errors"].append(["unavailable", f"{name}: {e}"])
     except Exception as e:
-        out["errors"].append(["error", f"{s.models[role]}: {e}"])
+        out["errors"].append(["error", f"{name}: {e}"])
 print(json.dumps(out), flush=True)
 # Leave at once: interpreter shutdown must never be what keeps the installer waiting (it once hung for good in
 # asyncio's clean-up on Python 3.12 for Windows).
@@ -539,10 +553,7 @@ os._exit(0 if not out["errors"] else 2 if any(k == "unavailable" for k, _ in out
 '@
 
 function Invoke-AiCheck($mode) {
-    $saved = $env:KOL_TRANSLATE_MODEL, $env:KOL_DRAFT_MODEL
-    if ($pinCmModels) { $env:KOL_TRANSLATE_MODEL, $env:KOL_DRAFT_MODEL = $CmModels.translate, $CmModels.draft }
-    try { $r = Run-Native { & $Py -I $AiCheck $App $backend $mode $script:ClaudeBin } }
-    finally { $env:KOL_TRANSLATE_MODEL, $env:KOL_DRAFT_MODEL = $saved }
+    $r = Run-Native { & $Py -I $AiCheck $App $backend $mode }
     $line = @($r.Out -split "`n" | Where-Object { $_.TrimStart().StartsWith("{") }) | Select-Object -Last 1
     $data = $null
     if ($line) { try { $data = $line | ConvertFrom-Json } catch { } }
@@ -555,68 +566,37 @@ function Wait-Retry($what) {
     return ($a -notmatch "^[sS]$")
 }
 
-function Install-ClaudeCode {
-    Say "  正在用官方安装器安装最新版 Claude Code（装在你自己的用户目录）…"
-    $r = Run-Native { powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex" }
-    $exe = Join-Path $env:USERPROFILE ".local\bin\claude.exe"
-    if ($r.Code -eq 0 -and (Test-Path $exe)) {
-        $script:ClaudeBin = $exe
-        $env:Path = (Split-Path $exe) + ";" + $env:Path
-        Say "  装好了：$exe"
-    } else {
-        Warn "  安装没成功：$(($r.Out -split "`n" | Select-Object -Last 3) -join ' ')"
-    }
-}
-
-# 在新窗口里登录：登录要开浏览器，可能还要粘贴验证码，安装窗口不适合
+# 在新窗口里运行 codemaker auth login：登录要开浏览器，安装窗口不适合
 # 每次运行最多自动弹一次，之后只提示（网络不通等别的原因也会走到这里，不能一直弹窗）
 function Open-AiLogin($bin) {
     if ($script:LoginOpened) { return }
     $script:LoginOpened = $true
     $quoted = "'" + ($bin -replace "'", "''") + "'"  # 用户名里可能有撇号
-    if ($backend -eq "codemaker") {
-        Start-Process powershell.exe -ArgumentList @("-NoExit", "-Command", "& $quoted auth login")
-    } else {
-        Start-Process powershell.exe -ArgumentList @("-NoExit", "-Command",
-            "Write-Host '输入 /login 回车，在浏览器里登录；登录好后输入 /exit，再回到安装窗口' -ForegroundColor Yellow; & $quoted")
-    }
+    Start-Process powershell.exe -ArgumentList @("-NoExit", "-Command", "& $quoted auth login")
 }
 
 function Connect-AI {
-    $label = if ($backend -eq "codemaker") { "CodeMaker" } else { "Claude Code" }
     while ($true) {
         $v = Invoke-AiCheck "version"
         if (-not $v.Data) {  # 检测脚本自己出错了，不是没装
-            Warn "  检测 $label 时出错："
+            Warn "  检测 CodeMaker 时出错："
             ($v.Out -split "`n" | Select-Object -Last 3) | ForEach-Object { Warn "    $_" }
             if (-not (Wait-Retry "  ")) { return $false }
             continue
         }
         $bin = $v.Data.binary
         if (-not $bin -and $v.Data.errors) {  # the check itself failed (timed out, crashed): say that, not "not found"
-            Warn "  检测 $label 时出错："
+            Warn "  检测 CodeMaker 时出错："
             @($v.Data.errors) | ForEach-Object { Warn "    $($_[1])" }
             if (-not (Wait-Retry "  ")) { return $false }
             continue
         }
         if (-not $bin) {
-            if ($backend -eq "claude") {
-                if ((Ask "  没找到 Claude Code。现在用官方安装器装上吗？(Y/n)" "Y") -match "^[Yy]") { Install-ClaudeCode; continue }
-            } else {
-                Warn "  没找到 CodeMaker 命令行。请先按公司指引安装 CodeMaker CLI。"
-            }
+            Warn "  没找到 CodeMaker 命令行。请先按公司指引安装 CodeMaker CLI。"
             if (-not (Wait-Retry "  装好后")) { return $false }
             continue
         }
-        if ($backend -eq "claude") {
-            $m = [regex]::Match("$($v.Data.version)", "\d+\.\d+\.\d+")
-            if ($m.Success -and [version]$m.Value -lt $ClaudeMin) {
-                Warn "  Claude Code 是 $($m.Value)，太旧了：起草用的模型要 $ClaudeMin 以上。"
-                if ((Ask "  现在用官方安装器装最新版吗？(Y/n)" "Y") -match "^[Yy]") { Install-ClaudeCode; continue }
-                if (-not (Wait-Retry "  自己升级好后")) { return $false }
-                continue
-            }
-        } elseif ((Run-Native { & $bin quota }).Code -ne 0) {
+        if ((Run-Native { & $bin quota }).Code -ne 0) {
             Warn "  CodeMaker 好像还没登录（也可能是网络不通，比如没连公司 VPN）。"
             if (-not $script:LoginOpened) { Say "  马上打开一个新窗口运行 codemaker auth login，登录好后回到这个窗口。" }
             else { Say "  需要登录的话，在 PowerShell 里运行 codemaker auth login。" }
@@ -624,20 +604,20 @@ function Connect-AI {
             if (-not (Wait-Retry "  登录好后")) { return $false }
             continue
         }
-        Say "  用 $($v.Data.models.translate)（翻译）和 $($v.Data.models.draft)（起草）各试一次，要半分钟到一分钟…"
+        Say "  用 $(if ($v.Data.model) { $v.Data.model } else { 'CodeMaker' }) 试一次，要半分钟左右…"
         $t = Invoke-AiCheck "smoke"
         if ($t.Code -eq 0 -and $t.Data) {
             Say "  AI 连接测试通过"
             # 后台服务的环境（PATH）和这个窗口可能不一样：把验证过的这个命令行写进设置，跑的就是验过的
-            if ($backend -eq "claude") { $script:ClaudeBin = $bin } else { $script:CodemakerBin = $bin }
+            $script:CodemakerBin = $bin
             return $true
         }
         $errs = if ($t.Data -and $t.Data.errors) { @($t.Data.errors | ForEach-Object { $_[1] }) } else { @(($t.Out -split "`n") | Select-Object -Last 3) }
-        Warn "  $label 还不能用："
+        Warn "  CodeMaker 还不能用："
         $errs | ForEach-Object { Warn "    $_" }
         if (($errs -join "`n") -match "没登录|登录已过期|authenticat|\b401\b|not logged") {
-            if (-not $script:LoginOpened) { Say "  马上打开一个新窗口让你登录 $label，登录好后回到这个窗口。" }
-            else { Say "  需要登录的话，在 PowerShell 里运行 $(if ($backend -eq 'codemaker') { 'codemaker auth login' } else { 'claude，再输入 /login' })。" }
+            if (-not $script:LoginOpened) { Say "  马上打开一个新窗口让你登录 CodeMaker，登录好后回到这个窗口。" }
+            else { Say "  需要登录的话，在 PowerShell 里运行 codemaker auth login。" }
             Open-AiLogin $bin
         }
         if (-not (Wait-Retry "  处理好后")) { return $false }
@@ -650,7 +630,7 @@ try {
 } finally { Remove-Item $AiCheck -ErrorAction SilentlyContinue }
 if (-not $aiOk) {
     Warn "  AI 还没连上：翻译和起草暂时用不了。处理好后在页面上方点“重新检测 AI”，或者重新运行本脚本。"
-    Send-Problem "安装：AI 没连上" "$backend 的连接检测没通过（同事选了跳过）"
+    Send-Problem "安装：AI 没连上" "CodeMaker 的连接检测没通过（同事选了跳过）"
 }
 
 # ---------------------------------------------------------------- 6. 你的设置（只写安装器负责的键，其余保持原样）
@@ -671,11 +651,9 @@ $answers = [ordered]@{
     paths = [ordered]@{}
     identity = [ordered]@{ name = $fullName }
     update = [ordered]@{}
-    feedback = [ordered]@{}
 }
-if ($script:ClaudeBin) { $answers.llm.claude_bin = $script:ClaudeBin }
+# 模型由程序的 llm.py 自己选（设置里有 llm.model 的照旧保留）；按用途分开的旧模型和别的 AI 的命令行路径在下面去掉
 if ($script:CodemakerBin) { $answers.llm.codemaker_bin = $script:CodemakerBin }
-if ($pinCmModels) { $answers.llm.models = $CmModels }
 # 新版程序第一次打开页面时，会请同事自己写签名和“我的谈判方式”（每人签名格式和打法都不一样）；
 # 旧版程序（v0.1.1 及以前）没有这一步，还是在这里把签名问全，否则签名只有名字。
 $setupInApp = [bool](Select-String -Quiet -SimpleMatch -Pattern 'id="setupDlg"' -LiteralPath (Join-Path $App "static\index.html"))
@@ -746,17 +724,44 @@ if (-not ((Has $old "paths") -and (Has $old.paths "sheet_workbook"))) {
 if (-not ((Has $old "paths") -and (Has $old.paths "autoreply_record"))) { $answers.paths.autoreply_record = Join-Path $Data "自动回复记录.md" }
 if ($Repo) { $answers.update.repo = $Repo }
 if ($Mirror) { $answers.update.mirror = $Mirror }
-if ($GoogleClientId) { $answers.google = [ordered]@{ client_id = $GoogleClientId; client_secret = $GoogleClientSecret } }
-if ($Feedback) { $answers.feedback.popo_webhook = $Feedback }
-elseif (-not ((Has $old "feedback") -and (Has $old.feedback "popo_webhook")) -and -not (Test-Path (Join-Path $App "feedback_address.json"))) {
-    Warn "  安装命令里没有反馈地址（-Feedback），这个版本也没自带。页面上的“反馈”照样能写，会先存在本机，有了地址再自动发出。"
-}
+if ($GoogleClientId) { $answers.google = [ordered]@{ client_id = $GoogleClientId } }  # 密钥不进设置，见下面
 $answersFile = Join-Path $env:TEMP ("kolmail-answers-" + [guid]::NewGuid().ToString("N") + ".json")
+$pruneFile = Join-Path $env:TEMP ("kolmail-prune-" + [guid]::NewGuid().ToString("N") + ".py")
+$pruneCode = @'
+import json, os, sys
+from pathlib import Path
+
+# llm.models (a model per role) and the command line of any other AI backend are no longer used: drop them
+p = Path(sys.argv[1])
+s = json.loads(p.read_text(encoding="utf-8-sig"))
+llm = s.get("llm")
+gone = [k for k in llm if k == "models" or (k.endswith("_bin") and k != "codemaker_bin")] if isinstance(llm, dict) else []
+if gone:
+    for k in gone:
+        del llm[k]
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+'@
 try {
     [IO.File]::WriteAllText($answersFile, ($answers | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
     $r = Run-Native { & $Py -I (Join-Path $App "tools\merge_settings.py") $settingsPath $answersFile }
     if ($r.Code -ne 0) { throw "写设置失败：$($r.Out)" }
-} finally { Remove-Item $answersFile -ErrorAction SilentlyContinue }
+    [IO.File]::WriteAllText($pruneFile, $pruneCode, (New-Object Text.UTF8Encoding $false))
+    $r = Run-Native { & $Py -I $pruneFile $settingsPath }
+    if ($r.Code -ne 0) { throw "写设置失败：$($r.Out)" }
+} finally { Remove-Item $answersFile, $pruneFile -ErrorAction SilentlyContinue }
+# 反馈地址和 Google 客户端密钥不写进任何文件，存进 Windows 凭据管理器；存不进去就先不用，安装照常继续
+if ($Feedback) {
+    $why = Save-Secret "feedback_webhook" $Feedback
+    if ($why) { Warn "  反馈地址没能存进 Windows 凭据管理器（$why），自动报错先不发。重新运行本脚本可以再存一次。" }
+} elseif (-not ((Has $old "feedback") -and (Has $old.feedback "popo_webhook")) -and -not (Test-Secret "feedback_webhook")) {
+    Warn "  安装命令里没有反馈地址（-Feedback）。页面上的“反馈”照样能写，会先存在本机，有了地址再自动发出。"
+}
+if ($GoogleClientSecret) {
+    $why = Save-Secret "google_client_secret" $GoogleClientSecret
+    if ($why) { Warn "  Google 客户端密钥没能存进 Windows 凭据管理器（$why），暂时连不了 Google 表格。重新运行本脚本可以再存一次。" }
+}
 $autoreply = Join-Path $Data "autoreply.json"
 if (-not (Test-Path $autoreply)) { Copy-Item (Join-Path $App "autoreply.example.json") $autoreply }
 # 装好算有人在用：头两周出问题照样报，打开页面之前就崩也能报上来；CI 上装的标成 CI 的，永远不报（autoreport.installed）

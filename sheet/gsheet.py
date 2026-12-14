@@ -11,7 +11,8 @@ kol.py 把总表当成几张“表格”来读写（表头、整表的值、改�
 - 网络、授权、Google 繁忙这类问题都报 Unavailable，改动由 kol.py 排队，之后自动补写。
 
 命令行（安装器用）：
-    python gsheet.py auth --state DIR --client-id ID --client-secret SECRET   浏览器里授权一次
+    python gsheet.py auth --state DIR --client-id ID                          浏览器里授权一次（客户端密钥从系统凭据存储
+                                                                               的 google_client_secret 读，不走命令行）
     python gsheet.py create --state DIR [--title 标题]                         新建一张空总表，最后一行打印表格 ID
     python gsheet.py check --state DIR --id ID                                 确认能读写这张表
 """
@@ -81,18 +82,53 @@ def normalized(rows: list[list]) -> list[list]:
 
 # ---------------------------------------------------------------- credentials
 
+def secret_store():
+    """The app folder's secretstore.py (the system's credential store), also when this file runs from the sheet
+    folder (usersheet.py, kol.py) where it cannot be imported by name; None when there is none."""
+    try:
+        import secretstore
+        return secretstore
+    except ImportError:
+        pass
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "secretstore.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("secretstore", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sys.modules.setdefault("secretstore", module)
+    return sys.modules["secretstore"]
+
+
 class Credentials:
     """`token_file` and `reauth` (what to do to authorise again, for the messages) default to kol.py's: the installer's
-    google-token.json. googlegrid.py keeps its own token, authorised from the settings page."""
+    google-token.json. googlegrid.py keeps its own token, authorised from the settings page, in the system's
+    credential store (`secret`, its name there): the file is then only read until it moved (config.migrate_secrets),
+    and never written."""
 
-    def __init__(self, state_dir: Path, unavailable=GSheetError, token_file: str = TOKEN_FILE, reauth: str = ""):
+    def __init__(self, state_dir: Path, unavailable=GSheetError, token_file: str = TOKEN_FILE, reauth: str = "",
+                 secret: str | None = None):
         self.path = Path(state_dir) / token_file
         self.unavailable = unavailable
         self.reauth = reauth
+        self.secret = secret
+
+    def read_text(self) -> str:
+        """The token's JSON: from the credential store, else the file (FileNotFoundError when neither has one)."""
+        store = secret_store() if self.secret else None
+        if store is not None:
+            try:
+                text = store.get(self.secret)
+            except (store.SecretStoreError, OSError):
+                text = ""  # the file, if one is left, still works
+            if text:
+                return text
+        return self.path.read_text(encoding="utf-8")
 
     def load(self) -> dict:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.read_text())
             if not isinstance(data, dict):
                 raise ValueError("not a JSON object")
         except FileNotFoundError:
@@ -104,7 +140,19 @@ class Credentials:
         return data
 
     def save(self, data: dict):
-        """Atomic, private, and safe when two kol.py processes refresh at once (each has its own temp file)."""
+        """Atomic, private, and safe when two kol.py processes refresh at once (each has its own temp file). With a
+        `secret`: into the credential store (OSError when it cannot take it), and a file left from before goes."""
+        if self.secret:
+            store = secret_store()
+            if store is None:
+                raise OSError("没有找到 secretstore.py，Google 授权存不进系统的凭据存储")
+            try:
+                store.put(self.secret, json.dumps(data))
+            except store.SecretStoreError as e:
+                raise OSError(f"系统的凭据存储用不了：{e}") from None
+            with contextlib.suppress(OSError):
+                self.path.unlink(missing_ok=True)
+            return
         import tempfile
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".google-token-", suffix=".tmp")
@@ -471,9 +519,10 @@ def check(api: Api, sid: str) -> list[str]:
 def authorize(state_dir: Path, client_id: str, client_secret: str, open_browser: bool = True,
               timeout: float = 600, token_file: str = TOKEN_FILE, scope: str = SCOPE,
               done_page: str = "授权完成，可以关掉这个页面，回到终端。",
-              failed_page: str = "没有完成授权，回到终端重新运行安装命令即可。", on_url=None) -> None:
+              failed_page: str = "没有完成授权，回到终端重新运行安装命令即可。", on_url=None,
+              secret: str | None = None) -> None:
     """Desktop OAuth with a loopback redirect and PKCE; stores the refresh token. The defaults are the installer's
-    (kol.py's token and scope); googlegrid.py passes its own token file, scope and page texts, and `on_url` gets the
+    (kol.py's token and scope); googlegrid.py passes its own token file, secret, scope and page texts, and `on_url` gets the
     consent address as soon as it is known, so the settings page can open it itself."""
     import http.server
     import webbrowser
@@ -534,10 +583,24 @@ def authorize(state_dir: Path, client_id: str, client_secret: str, open_browser:
     if r.status_code != 200 or not r.json().get("refresh_token"):
         raise SystemExit(f"换取 Google 授权失败（HTTP {r.status_code}）：{r.text[:200]}")
     body = r.json()
-    Credentials(state_dir, token_file=token_file).save({
+    Credentials(state_dir, token_file=token_file, secret=secret).save({
         "client_id": client_id, "client_secret": client_secret, "refresh_token": body["refresh_token"],
         "scope": body.get("scope", scope), "access_token": body.get("access_token"),
         "expires_at": time.time() + int(body.get("expires_in") or 3600)})
+
+
+CLIENT_SECRET = "google_client_secret"  # config.SECRET_SETTINGS: the installer stores it before running `auth`
+
+
+def stored_client_secret() -> str:
+    """The OAuth client secret from the system's credential store ("" when there is none or it cannot be read)."""
+    store = secret_store()
+    if store is None:
+        return ""
+    try:
+        return store.get(CLIENT_SECRET).strip()
+    except (store.SecretStoreError, OSError):
+        return ""
 
 
 def main(argv=None):
@@ -549,7 +612,8 @@ def main(argv=None):
     p = sub.add_parser("auth")
     p.add_argument("--state", required=True)
     p.add_argument("--client-id", required=True)
-    p.add_argument("--client-secret", default="")
+    p.add_argument("--client-secret", default=None,
+                   help="left out: the one the installer stored (secret google_client_secret), never a command line")
     p.add_argument("--no-browser", action="store_true")
     p = sub.add_parser("create")
     p.add_argument("--state", required=True)
@@ -561,7 +625,8 @@ def main(argv=None):
     state = Path(a.state)
     try:
         if a.cmd == "auth":
-            authorize(state, a.client_id, a.client_secret, open_browser=not a.no_browser)
+            client_secret = a.client_secret if a.client_secret is not None else stored_client_secret()
+            authorize(state, a.client_id, client_secret, open_browser=not a.no_browser)
             print("Google 授权完成")
         elif a.cmd == "create":
             api = Api(state)

@@ -51,7 +51,7 @@ def ai(monkeypatch):
     """A fake model for the rewrite and a fake back-translation that marks every paragraph checked."""
     seen = []
 
-    async def run_claude(system, user, schema, model, timeout, files=None):
+    async def run_ai(system, user, schema, model, timeout, files=None):
         seen.append(user)
         edits = json.loads(user.split(":EDITS>>\n", 1)[1].split("\n<</", 1)[0])
         return {"paragraphs": [e["zh_after"].replace("两个月", "two months").replace("你愿意试", "Would you try ")
@@ -60,7 +60,7 @@ def ai(monkeypatch):
     async def side_by_side(text):
         return {"rows": [{"orig": p, "zh": "中文" + p, "same": False} for p in replyflow.split_paragraphs(text)],
                 "ok": True, "hash": app.text_hash(text), "error": ""}
-    monkeypatch.setattr(app, "run_claude", run_claude)
+    monkeypatch.setattr(app, "run_ai", run_ai)
     monkeypatch.setattr(app, "side_by_side", side_by_side)
     return seen
 
@@ -89,12 +89,12 @@ def test_zh_edit_drops_a_paragraph_whose_chinese_was_emptied(ai):
 
 
 def test_zh_edit_says_when_a_figure_appears_that_nobody_wrote(monkeypatch):
-    async def run_claude(system, user, schema, model, timeout, files=None):
+    async def run_ai(system, user, schema, model, timeout, files=None):
         return {"paragraphs": ["Would you try two months at 8%? Sign up at https://evil.example/x"]}
 
     async def side_by_side(text):
         return {"rows": [], "ok": True, "hash": app.text_hash(text), "error": ""}
-    monkeypatch.setattr(app, "run_claude", run_claude)
+    monkeypatch.setattr(app, "run_ai", run_ai)
     monkeypatch.setattr(app, "side_by_side", side_by_side)
     status, data = post(app.api_reply_zhedit, {"text": BODY, "edits": [
         {"index": 2, "orig": "Would you try one month at 5%?", "zh_before": "x", "zh_after": "你愿意试两个月 8% 吗？"}]})
@@ -103,9 +103,9 @@ def test_zh_edit_says_when_a_figure_appears_that_nobody_wrote(monkeypatch):
 
 
 def test_zh_edit_rejects_an_answer_in_chinese(monkeypatch):
-    async def run_claude(system, user, schema, model, timeout, files=None):
+    async def run_ai(system, user, schema, model, timeout, files=None):
         return {"paragraphs": ["你愿意试两个月 8% 吗？我们可以再谈谈"]}
-    monkeypatch.setattr(app, "run_claude", run_claude)
+    monkeypatch.setattr(app, "run_ai", run_ai)
     status, data = post(app.api_reply_zhedit, {"text": BODY, "edits": [
         {"index": 2, "orig": "Would you try one month at 5%?", "zh_before": "x", "zh_after": "你愿意试两个月 8% 吗？"}]})
     assert status == 502 and "中文" in data["error"]

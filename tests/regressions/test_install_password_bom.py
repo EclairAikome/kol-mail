@@ -14,7 +14,7 @@ def test_passwords_reach_the_mail_component_byte_for_byte(run_ps_functions, tmp_
     stub.write_text(STUB, encoding="utf-8")
     got = tmp_path / "stdin.bin"
     first, second = "Pässwörd-密码 #1", "plain-ASCII-2"
-    r = run_ps_functions(["Run-Native", "?Join-NativeArgs", "Invoke-McpWithSecret"], f"""
+    r = run_ps_functions(["Run-Native", "?Join-NativeArgs", "?Invoke-WithSecret", "Invoke-McpWithSecret"], f"""
         chcp 65001 > $null  # what the colleague kit's .cmd does before starting install.ps1
         [Console]::InputEncoding = [Text.Encoding]::UTF8  # UTF-8 *with* a BOM preamble, as chcp 65001 leaves it
         $Mcp = '{sys.executable}'

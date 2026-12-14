@@ -46,7 +46,7 @@ def world(tmp_path, monkeypatch):
         calls.append({"role": role, "effort": app.LLM_EFFORT.get(), "kind": app.LLM_KIND.get(), "user": user,
                       "system": system})
         return ANSWER
-    monkeypatch.setattr(app, "run_claude", model)
+    monkeypatch.setattr(app, "run_ai", model)
     return {"store": s, "calls": calls}
 
 

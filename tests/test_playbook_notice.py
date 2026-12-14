@@ -155,7 +155,7 @@ def test_an_sop_that_did_not_change_costs_no_model_call(tmp_path, monkeypatch):
     async def model(*a, **k):
         asked.append(a)
         return {"hunks": [], "summary_zh": ""}
-    monkeypatch.setattr(app, "run_claude", model)
+    monkeypatch.setattr(app, "run_ai", model)
     first = asyncio.run(app.sop_sync())
     again = asyncio.run(app.sop_sync())
     assert first["docs"][0].get("first") and again["docs"][0]["changed"] is False and asked == []
@@ -173,7 +173,7 @@ def test_a_changed_sop_only_proposes_and_never_writes(tmp_path, monkeypatch):
             "section": "十一", "op": "insert_after", "anchor": "- 用对方的语言回复。", "new_text": "- SOP 说要更热情。",
             "kind": "rule", "touches_rules": [], "evidence_episode_ids": [], "evidence_quote": "默认佣金 6%。",
             "why_zh": "跟 SOP"}]}
-    monkeypatch.setattr(app, "run_claude", model)
+    monkeypatch.setattr(app, "run_ai", model)
     asyncio.run(app.sop_sync())
     out = asyncio.run(app.sop_sync())
     # POPO sends the whole document as one line of HTML: the model must see the sentence that changed, not all of it

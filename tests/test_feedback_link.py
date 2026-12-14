@@ -1,6 +1,6 @@
-"""The 反馈 link that every copy has: the robot address comes from settings.json (typed on the 设置 page) or, when
-none is set there, from feedback_address.json that a release carries; feedback that cannot go out yet (no address, no
-network, POPO refusing) waits on this machine and goes out by itself later, oldest first."""
+"""The 反馈 link that every copy has: the robot address is the one typed on the 设置 page (or given to the installer),
+kept in the system's credential store, never in a file a release carries; feedback that cannot go out yet (no address,
+no network, POPO refusing) waits on this machine and goes out by itself later, oldest first."""
 
 import asyncio
 import json
@@ -12,17 +12,16 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
 
 import app  # noqa: E402
 import autoreport  # noqa: E402
 import config  # noqa: E402
 import feedback  # noqa: E402
-import publish  # noqa: E402
+import secretstore  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
 HOOK = "https://open.popo.example/robot/webhook/send?key=test"
-SHIPPED = "https://open.popo.example/robot/webhook/send?key=shipped"
+OTHER = "https://open.popo.example/robot/webhook/send?key=other"
 PAGE = {"x-kol-mail": "1", "origin": "http://127.0.0.1:8765"}
 
 
@@ -43,13 +42,11 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setitem(app.CFG, "feedback", {"popo_webhook": "", "body_key": "message"})
     monkeypatch.setattr(app, "feedback_limit", feedback.Limiter())
     monkeypatch.setattr(app, "FEEDBACK_OUTBOX", feedback.Outbox(tmp_path / "feedback_outbox.json"))
-    monkeypatch.setattr(app, "BASE", tmp_path / "app")
-    (tmp_path / "app").mkdir()
     settings = tmp_path / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(config, "SETTINGS_FILE", settings)
     monkeypatch.setattr(autoreport, "_cfg", {**autoreport._cfg})
-    seen["app_dir"], seen["settings"] = tmp_path / "app", settings
+    seen["settings"] = settings
     return seen
 
 
@@ -57,58 +54,50 @@ def client():
     return TestClient(app.app, base_url="http://127.0.0.1:8765")
 
 
-def ship(app_dir: Path, url: str):
-    (app_dir / feedback.SHIPPED_FILE).write_text(json.dumps({"popo_webhook": url}), encoding="utf-8")
+def use(url: str):
+    """The address the app has (the world's own copy of the feedback settings)."""
+    app.CFG["feedback"]["popo_webhook"] = url
 
 
 # ---------------------------------------------------------------- where the address comes from
 
-def test_the_settings_address_wins_then_the_one_the_release_carries(tmp_path):
-    assert feedback.address("", tmp_path) == ("", "")
-    ship(tmp_path, SHIPPED)
-    assert feedback.address("", tmp_path) == (SHIPPED, "release")
-    assert feedback.address(HOOK, tmp_path) == (HOOK, "settings")
-    assert feedback.address("not a link", tmp_path) == (SHIPPED, "release")
+def test_only_a_configured_https_address_counts():
+    assert feedback.address("") == ("", "")
+    assert feedback.address(None) == ("", "")
+    assert feedback.address(HOOK) == (HOOK, "settings")
+    assert feedback.address(f"  {HOOK} ") == (HOOK, "settings")
+    assert feedback.address("not a link") == ("", "")
+    assert feedback.address("http://plain.example/hook") == ("", "")
+    assert feedback.address("https://a.example/x y") == ("", "")
 
 
-def test_a_broken_or_odd_release_file_gives_no_address(tmp_path):
-    (tmp_path / feedback.SHIPPED_FILE).write_text("{oops", encoding="utf-8")
-    assert feedback.address("", tmp_path) == ("", "")
-    ship(tmp_path, "http://plain.example/hook")
-    assert feedback.address("", tmp_path) == ("", "")
-    ship(tmp_path, "https://a.example/x y")
-    assert feedback.address("", tmp_path) == ("", "")
+def test_a_file_in_the_app_folder_gives_no_address(world, monkeypatch, tmp_path):
+    """Releases carried feedback_address.json before 1.3: such a file is never read now."""
+    (tmp_path / "feedback_address.json").write_text(json.dumps({"popo_webhook": OTHER}), encoding="utf-8")
+    monkeypatch.setattr(app, "BASE", tmp_path)
+    assert app.feedback_address() == ("", "")
+    assert client().get("/api/status", headers=PAGE).json()["feedback_ready"] is False
 
 
-def test_status_says_ready_with_only_the_release_address(world):
-    ship(world["app_dir"], SHIPPED)
+def test_status_says_ready_with_an_address(world):
+    use(HOOK)
     assert client().get("/api/status", headers=PAGE).json()["feedback_ready"] is True
 
 
-def test_automatic_reports_use_the_release_address_too(world):
-    ship(world["app_dir"], SHIPPED)
+def test_automatic_reports_use_the_same_address(world):
+    use(HOOK)
     app.apply_feedback_address()
-    assert autoreport._cfg["webhook"] == SHIPPED
-
-
-def test_a_crash_report_finds_the_release_address(tmp_path, monkeypatch):
-    """report_exit runs without the app: no settings.json, no earlier state, only the release's file."""
-    (tmp_path / "data").mkdir()
-    ship(tmp_path, SHIPPED)
-    monkeypatch.setattr(autoreport, "_cfg", {**autoreport._cfg})
-    monkeypatch.setattr(autoreport, "report", lambda *a, **k: True)
-    autoreport.report_exit(1, tmp_path / "missing.log", app_dir=tmp_path)
-    assert autoreport._cfg["webhook"] == SHIPPED
+    assert autoreport._cfg["webhook"] == HOOK
 
 
 # ---------------------------------------------------------------- sending, and waiting when it cannot
 
 def test_with_an_address_it_goes_out_at_once(world):
-    ship(world["app_dir"], SHIPPED)
+    use(HOOK)
     r = client().post("/api/feedback", json={"text": "按钮挡住了", "kind": "bug"}, headers=PAGE)
     assert r.status_code == 200 and r.json() == {"ok": True}
     [(url, text)] = world["posts"]
-    assert url == SHIPPED and "按钮挡住了" in text and "KOL Mail" in text
+    assert url == HOOK and "按钮挡住了" in text and "KOL Mail" in text
     assert app.FEEDBACK_OUTBOX.pending() == 0
 
 
@@ -116,13 +105,13 @@ def test_without_an_address_it_waits_here_and_goes_once_one_comes(world):
     r = client().post("/api/feedback", json={"text": "第一条", "kind": "idea"}, headers=PAGE)
     assert r.status_code == 200 and r.json()["queued"] is True and "存在本机" in r.json()["note"]
     assert world["posts"] == [] and app.FEEDBACK_OUTBOX.pending() == 1
-    ship(world["app_dir"], SHIPPED)
+    use(HOOK)
     assert asyncio.run(app.flush_feedback()) == 1
     assert "第一条" in world["posts"][0][1] and app.FEEDBACK_OUTBOX.pending() == 0
 
 
 def test_no_network_keeps_it_and_older_ones_go_first(world):
-    ship(world["app_dir"], SHIPPED)
+    use(HOOK)
     world["down"] = True
     for text in ("老的", "新的"):
         r = client().post("/api/feedback", json={"text": text, "kind": "bug"}, headers=PAGE)
@@ -133,7 +122,7 @@ def test_no_network_keeps_it_and_older_ones_go_first(world):
 
 
 def test_a_popo_refusal_is_said_and_the_text_is_kept(world):
-    ship(world["app_dir"], SHIPPED)
+    use(HOOK)
     world["answer"] = (200, {"errcode": 1, "errmsg": "keywords not in content"})
     r = client().post("/api/feedback", json={"text": "hi", "kind": "idea"}, headers=PAGE)
     assert r.status_code == 200 and "POPO 拒收" in r.json()["note"] and app.FEEDBACK_OUTBOX.pending() == 1
@@ -188,56 +177,48 @@ def test_the_settings_box_saves_shows_and_clears_the_address(world):
     assert http.get("/api/feedback/address", headers=PAGE).json()["source"] == ""
     r = http.post("/api/feedback/address", json={"url": HOOK}, headers=PAGE)
     assert r.status_code == 200 and r.json()["source"] == "settings"
-    assert json.loads(world["settings"].read_text(encoding="utf-8"))["feedback"]["popo_webhook"] == HOOK
+    # into the credential store, never into settings.json
+    assert secretstore.get("feedback_webhook") == HOOK
+    assert HOOK not in world["settings"].read_text(encoding="utf-8")
     shown = http.get("/api/feedback/address", headers=PAGE).json()
-    assert shown["source"] == "settings" and HOOK not in json.dumps(shown) and shown["tail"] == HOOK[-6:]
+    assert shown["source"] == "settings" and HOOK not in json.dumps(shown) and shown["tail"] == HOOK[-4:]
     assert autoreport._cfg["webhook"] == HOOK
-    ship(world["app_dir"], SHIPPED)
+    assert config.load()["feedback"]["popo_webhook"] == HOOK  # what the next start reads
     r = http.post("/api/feedback/address", json={"url": ""}, headers=PAGE)
-    assert r.json()["source"] == "release" and app.feedback_address()[0] == SHIPPED
+    assert r.json()["source"] == "" and app.feedback_address() == ("", "")
+    assert secretstore.get("feedback_webhook") == "" and autoreport._cfg["webhook"] == ""
+
+
+def test_the_settings_box_blanks_an_address_left_in_settings_json(world):
+    world["settings"].write_text(json.dumps({"feedback": {"popo_webhook": OTHER, "body_key": "message"}}),
+                                 encoding="utf-8")
+    r = client().post("/api/feedback/address", json={"url": HOOK}, headers=PAGE)
+    assert r.status_code == 200
+    saved = json.loads(world["settings"].read_text(encoding="utf-8"))
+    assert saved["feedback"] == {"popo_webhook": "", "body_key": "message"}
+    assert secretstore.get("feedback_webhook") == HOOK
+
+
+def test_the_settings_box_says_so_when_the_store_refuses(world, monkeypatch):
+    def refuse(name, value):
+        raise secretstore.SecretStoreError("Credential Manager write failed (5)")
+    monkeypatch.setattr(secretstore, "put", refuse)
+    r = client().post("/api/feedback/address", json={"url": HOOK}, headers=PAGE)
+    assert r.status_code == 500 and "没保存上" in r.json()["error"]
+    assert HOOK not in world["settings"].read_text(encoding="utf-8") and app.feedback_address() == ("", "")
 
 
 def test_the_settings_box_refuses_what_is_not_an_https_link(world):
     r = client().post("/api/feedback/address", json={"url": "http://x.example/hook"}, headers=PAGE)
     assert r.status_code == 400
     assert "feedback" not in json.loads(world["settings"].read_text(encoding="utf-8"))
+    assert secretstore.get("feedback_webhook") == ""
 
 
 def test_a_saved_address_sends_what_was_waiting(world):
     client().post("/api/feedback", json={"text": "等地址", "kind": "bug"}, headers=PAGE)
     client().post("/api/feedback/address", json={"url": HOOK}, headers=PAGE)
     assert [u for u, _ in world["posts"]] == [HOOK] and app.FEEDBACK_OUTBOX.pending() == 0
-
-
-# ---------------------------------------------------------------- the release carries the address
-
-def test_a_release_writes_the_address_file_and_the_scan_lets_only_that_file_hold_it(tmp_path, monkeypatch):
-    real_hook = "https://open.popo.example/open-apis/" + "robots/hook/" + "0123456789abcdef0123"
-    deny = tmp_path / "root" / "data" / "publish-denylist.txt"
-    deny.parent.mkdir(parents=True)
-    deny.write_text("secretword\n", encoding="utf-8")
-    monkeypatch.setattr(publish, "ROOT", tmp_path / "root")
-    clone = tmp_path / "clone"
-    clone.mkdir()
-    rel = publish.ship_feedback(clone, real_hook)
-    assert rel == feedback.SHIPPED_FILE
-    assert feedback.address("", clone) == (real_hook, "release")
-    (clone / "note.md").write_text(f"leaked {real_hook}\n", encoding="utf-8")
-    hits = publish.scan(clone, [rel, "note.md"])
-    assert not any(h.startswith(rel) for h in hits) and any(h.startswith("note.md") for h in hits)
-    (clone / rel).write_text(json.dumps({"popo_webhook": real_hook, "x": "secretword"}), encoding="utf-8")
-    assert any(h.startswith(rel) for h in publish.scan(clone, [rel]))  # only the address is let through
-
-
-def test_the_release_address_comes_from_the_option_or_the_dev_settings(tmp_path, monkeypatch):
-    monkeypatch.setattr(publish, "ROOT", tmp_path)
-    assert publish.release_feedback("") == ""
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "settings.json").write_text(json.dumps({"feedback": {"popo_webhook": HOOK}}), encoding="utf-8")
-    assert publish.release_feedback("") == HOOK
-    assert publish.release_feedback(SHIPPED) == SHIPPED
-    with pytest.raises(SystemExit):
-        publish.release_feedback("http://not-https.example/x")
 
 
 # ---------------------------------------------------------------- found in review
@@ -283,20 +264,28 @@ def test_refusals_in_a_row_stop_the_flush(tmp_path):
 
 
 def test_a_dev_copy_keeps_feedback_and_sends_nothing(world, monkeypatch):
-    ship(world["app_dir"], SHIPPED)
+    use(HOOK)
     monkeypatch.setattr(app, "DEV", True)
     r = client().post("/api/feedback", json={"text": "x", "kind": "bug"}, headers=PAGE)
     assert r.json()["queued"] is True and world["posts"] == []
 
 
-def test_the_crash_reporter_reads_the_release_address_under_python_isolated_mode(tmp_path):
-    """The service runners start autoreport.py with python -I: the app's other modules cannot be imported there."""
+def test_the_crash_reporter_reads_the_stored_address_under_python_isolated_mode(tmp_path):
+    """The service runners start autoreport.py with python -I: the app's other modules cannot be imported there, so
+    it loads the app folder's secretstore.py by its path. A feedback_address.json left from an older release is not
+    read."""
+    import os
     import shutil
     import subprocess
     app_dir = tmp_path / "app"
     (app_dir / "data").mkdir(parents=True)
     shutil.copy(ROOT / "autoreport.py", app_dir / "autoreport.py")
-    ship(app_dir, SHIPPED)
+    shutil.copy(ROOT / "secretstore.py", app_dir / "secretstore.py")
+    (app_dir / "feedback_address.json").write_text(json.dumps({"popo_webhook": OTHER}), encoding="utf-8")
+    env = dict(os.environ, KOL_SECRET_STORE="file", KOL_MAIL_DATA=str(app_dir / "data"))
+    stored = subprocess.run([sys.executable, "-I", str(app_dir / "secretstore.py"), "set", "feedback_webhook"],
+                            input=HOOK.encode(), capture_output=True, env=env, timeout=60)
+    assert stored.returncode == 0, stored.stderr
     probe = tmp_path / "probe.py"
     probe.write_text(
         "import importlib.util, sys\n"
@@ -305,9 +294,9 @@ def test_the_crash_reporter_reads_the_release_address_under_python_isolated_mode
         "m.report = lambda *a, **k: True\n"
         f"m.report_exit(1, r'{tmp_path / 'none.log'}', app_dir=__import__('pathlib').Path(r'{app_dir}'))\n"
         "print(m._cfg['webhook'])\n", encoding="utf-8")
-    out = subprocess.run([sys.executable, "-I", str(probe)], capture_output=True, text=True, timeout=60)
-    assert out.stdout.strip().endswith(SHIPPED), out.stderr
+    out = subprocess.run([sys.executable, "-I", str(probe)], capture_output=True, text=True, env=env, timeout=60)
+    assert out.stdout.strip().endswith(HOOK), out.stderr
 
 
 def test_an_address_with_a_backslash_is_not_taken():
-    assert not feedback.valid("https://a.example/x\y")
+    assert not feedback.valid("https://a.example/x\\y")

@@ -363,3 +363,86 @@ def test_a_telegram_file_of_unknown_type_is_not_downloaded(monkeypatch):
     found = asyncio.run(app.telegram_materials(1, [{"id": 3, "date": "d", "media": "document: prices.txt"}]))
     assert found[0]["status"] == mt.UNREAD and "查不到文件类型" in found[0]["reason"]
     assert calls == ["get_media_info"]
+
+
+# ---------------------------------------------------------------- Defender and non-ASCII paths
+
+class FakeScan:
+    """MpCmdRun as a stand-in: records the -File it was given; `quarantine` deletes that file like a found threat."""
+
+    def __init__(self, quarantine=False):
+        self.quarantine = quarantine
+        self.scanned = []
+
+    async def __call__(self, *argv, **kwargs):
+        target = Path(argv[argv.index("-File") + 1])
+        self.scanned.append((target, target.exists()))
+        if self.quarantine:
+            target.unlink()
+        fake = self
+
+        class Proc:
+            returncode = 2 if fake.quarantine else 0
+
+            async def communicate(self):
+                words = "found 1 threats" if fake.quarantine else "found no threats"
+                return f"Scanning {target}...\n{words}.\n".encode(), None
+        return Proc()
+
+
+@pytest.fixture
+def fake_defender(monkeypatch, tmp_path):
+    monkeypatch.setattr(app, "MACOS", False)
+    monkeypatch.setattr(app, "DEFENDER", "MpCmdRun.exe")
+    scan_base = tmp_path / "scan-base"
+    scan_base.mkdir()
+    monkeypatch.setattr(app, "scan_dir", lambda: scan_base)
+    return scan_base
+
+
+def test_a_non_ascii_path_is_scanned_as_an_ascii_copy_that_is_removed_after(fake_defender, tmp_path, monkeypatch):
+    """Before: MpCmdRun's report stopped at "Scanning D:\\KOL\\KOL" for a file under a Chinese-named folder, so every attachment
+    there was refused as a failed scan."""
+    scan = FakeScan()
+    monkeypatch.setattr(app.asyncio, "create_subprocess_exec", scan)
+    folder = tmp_path / "达人资料" / "附件"
+    folder.mkdir(parents=True)
+    pdf = folder / "报价单.pdf"
+    pdf.write_bytes(b"%PDF-1.4 hello")
+    assert asyncio.run(app.defender_scan(pdf)) is None
+    (target, existed), = scan.scanned
+    assert str(target).isascii() and existed and target.suffix == ".pdf"
+    assert target.is_relative_to(fake_defender) and not target.parent.exists()  # the copy's folder is gone
+    assert pdf.read_bytes() == b"%PDF-1.4 hello"
+
+
+def test_an_ascii_path_is_scanned_in_place(fake_defender, tmp_path, monkeypatch):
+    scan = FakeScan()
+    monkeypatch.setattr(app.asyncio, "create_subprocess_exec", scan)
+    pdf = tmp_path / "quote.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    if not str(pdf).isascii():
+        pytest.skip("this machine's temp folder is not plain ASCII")
+    assert asyncio.run(app.defender_scan(pdf)) is None
+    assert scan.scanned == [(pdf, True)] and list(fake_defender.iterdir()) == []
+
+
+def test_a_quarantined_copy_refuses_the_original(fake_defender, tmp_path, monkeypatch):
+    monkeypatch.setattr(app.asyncio, "create_subprocess_exec", FakeScan(quarantine=True))
+    folder = tmp_path / "达人资料"
+    folder.mkdir()
+    bad = folder / "合同.docx"
+    bad.write_bytes(b"PK")
+    reason = asyncio.run(app.defender_scan(bad))
+    assert reason and ("隔离" in reason or "威胁" in reason)
+    assert list(fake_defender.iterdir()) == []
+
+
+def test_no_ascii_temp_folder_is_a_refusal_not_a_pass(fake_defender, tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "scan_dir", lambda: None)
+    monkeypatch.setattr(app.asyncio, "create_subprocess_exec", FakeScan())
+    folder = tmp_path / "达人资料"
+    folder.mkdir()
+    pdf = folder / "a.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    assert "非英文字符" in asyncio.run(app.defender_scan(pdf))

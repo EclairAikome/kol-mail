@@ -1,7 +1,7 @@
 """Automatic error reports from colleagues' machines to the maintainer's POPO feedback group.
 
 Whatever goes wrong on a colleague's PC reaches the group on its own, through the same robot webhook as the
-feedback button (settings.json feedback.popo_webhook, handed out with the installer): failed requests, background
+feedback button (handed out with the installer, kept in the system's credential store): failed requests, background
 tasks that die, the errors the status bar shows (AI, mail, KOL sheet, notifications, phone, updates), and an
 app that exits with an error (the service runners call report_exit). The installers send their own reports
 (install.ps1, install.sh) in the same format.
@@ -16,7 +16,8 @@ must not use up the robot's sending limit and crowd out the next new error. A st
 retrying on its own waits half an hour first (StateWatcher): most are gone by then. What was sent when is kept in
 data/autoreport.json, so a crash-and-restart loop does not resend either; an error counts as sent only once the
 robot took it, so one that met no network goes again next time. Secrets (tokens, webhooks, keys) are
-masked; nothing is sent from a dev copy (KOL_DEV=1) or when no webhook is configured. Sending never raises.
+masked, and so is every e-mail address in the error, the details and the log lines but its domain (k***@example.com;
+the 环境 line names the reporter as before); nothing is sent from a dev copy (KOL_DEV=1) or when no webhook is configured. Sending never raises.
 
 Only real use is reported (the owner's rule of 2026-12-05, after v1.2.0 carried the robot's address in every copy):
 nothing goes out on a CI runner (GitHub Actions or any CI that sets CI=true: its installs test a mailbox that does
@@ -62,16 +63,16 @@ def in_ci() -> bool:
 # lines of its traceback, not the whole traceback: source lines and paths would match anything.
 HINTS = [
     (r"No context found for instance", "CodeMaker 版本太旧：在同事电脑上运行 codemaker upgrade", "ai"),
-    (r"or newer is required", "Claude Code 版本太旧：运行 claude update，或重新运行安装命令", "ai"),
+    (r"or newer is required", "AI 命令行版本太旧：更新它，或重新运行安装命令", "ai"),
     (r"POPO 授权过期|没有 popo-cli|popo-cli auth login",  # before the AI's "auth login"
      "popo-cli 没装好、没登录或 POPO 授权过期：让同事在终端运行 popo-cli auth login，并在 POPO 里确认授权卡片", None),
     (r"not logged in|API Error: 401|/login\b|oauth (access )?token|auth login|没登录|登录已过期",
-     "AI 没登录或登录过期：让同事运行 codemaker auth login（或 claude 里 /login）", "ai"),
+     "AI 没登录或登录过期：让同事运行 codemaker auth login", "ai"),
     (r"邮箱密码被服务器拒绝",
      "邮箱密码被服务器拒绝（多半是公司重置了密码）：同事在 KOL Mail 页面弹出的窗口里输入新密码就好", None),
     (r"provider policy rejected|LOGIN failed|Authentication failed|AUTHENTICATIONFAILED|Credential is unavailable",
      "邮箱服务器不接受密码：密码或授权码不对，或者邮箱没开 IMAP/SMTP；让同事在登录页重新登录", "mail"),
-    (r"spend limit|用量到上限", "AI 账号的用量到上限了（比如 Claude 的月度花费上限）：账号主人调高上限，或者等它重置", "ai"),
+    (r"spend limit|用量到上限", "AI 账号的用量到上限了：账号主人调高上限，或者等它重置", "ai"),
     (r"\bquota\b|usage limit|额度|credit balance", "AI 额度用完或被限流：等额度恢复，或换 AI 后端", "ai"),
     (r"rate limit exceeded", "GitHub 匿名接口限流（公司网络共用出口 IP）：稍后再试，或换手机热点", None),
     (r"CERTIFICATE_VERIFY_FAILED|certificate verify failed|SSLCertVerificationError",
@@ -107,6 +108,8 @@ SECRETS = [
     re.compile(r"(?i)(cookie|set-cookie)\s*:\s*[^\n]+"),
     re.compile(r"(?i)(password|passwd|secret|token|api[_-]?key)(['\"]?\s*[=:]\s*['\"]?|\s+)[^\s\"',;]{4,}"),
     re.compile(r"TELEGRAM_SESSION_STRING\s*=\s*\S+"),
+    re.compile(r"ya29\.[\w-]{20,}|1//[\w-]{20,}"),                    # Google access and refresh tokens
+    re.compile(r"(?i)\b(password|passwd|secret|token)(\s+(?:is|was)\s+)\S{4,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
 ]
 
@@ -120,8 +123,9 @@ _cfg: dict = {"webhook": "", "body_key": "message", "version": "?", "state_file"
 
 def configure(webhook: str, version: str, state_file: Path | None, *, body_key: str = "message", who: str = "",
               enabled: bool = True, context=None):
-    """context: a function returning extra facts for the 环境 line (AI backend ...). The webhook is also kept in the
-    state file: a settings.json broken badly enough to crash the app can then still be reported (report_exit)."""
+    """context: a function returning extra facts for the 环境 line (AI backend ...). The body key and who are also
+    kept in the state file, so a settings.json broken badly enough to crash the app can still be reported
+    (report_exit); the webhook is not: it lives in the system's credential store, where report_exit finds it."""
     _cfg.update(webhook=webhook or "", body_key=body_key or "message", version=version, state_file=state_file,
                 who=who, context=context,
                 enabled=bool(enabled and str(webhook or "").startswith("https://") and os.environ.get("KOL_DEV") != "1"
@@ -129,7 +133,7 @@ def configure(webhook: str, version: str, state_file: Path | None, *, body_key: 
     if _cfg["enabled"]:
         with _lock:
             data = _load()
-            if data.get("cfg") != (cfg := {"webhook": webhook, "body_key": _cfg["body_key"], "who": who}):
+            if data.get("cfg") != (cfg := {"body_key": _cfg["body_key"], "who": who}):
                 _save({**data, "cfg": cfg})
 
 
@@ -189,7 +193,17 @@ def mask(text: str) -> str:
         text = rule.sub(lambda m: (m.group(1) + m.group(2) + "***") if m.re.groups >= 2 and m.group(2) else "***", text)
     if _cfg["webhook"]:  # after the rules: they mask the whole address, this only the configured part of it
         text = text.replace(_cfg["webhook"], "***")
-    return text
+    text = text.replace("%40", "@").replace("\uff20", "@").replace("\\u0040", "@")  # spelled-out @ signs too
+    text = QUOTED_EMAIL.sub(lambda m: f"***@{m.group(1)}", text)
+    return EMAIL.sub(lambda m: f"{m.group(1)}***@{m.group(2)}", text)
+
+
+# An e-mail address (a KOL's, a colleague's): only its first character and its domain go along.
+# Any character but space, quote marks, brackets and separators may be part of the name before the @ (non-ASCII
+# letters and apostrophes included); the domain may be in any script or a bare host name.
+EMAIL = re.compile(r"(?<![^\s<>()\[\]{},;:\"'`|=])([^\s<>()\[\]{},;:\"'`|=@*])[^\s<>()\[\]{},;:\"`|=@]*"
+                   r"@([\w-]+(?:\.[\w-]+)*)")
+QUOTED_EMAIL = re.compile(r"\"[^\"@\n]{1,64}\"@([\w-]+(?:\.[\w-]+)*)")
 
 
 def diagnose(text: str, where: str = "") -> str:
@@ -362,11 +376,31 @@ def flush(timeout: float = 20):
         time.sleep(0.1)
 
 
+WEBHOOK_SECRET = "feedback_webhook"  # config.SECRET_SETTINGS
+
+
+def stored_webhook(app_dir: Path) -> str:
+    """The feedback robot's address from the system's credential store, through the app folder's secretstore.py
+    loaded by its path: the runners start this file with python -I, where the app's modules cannot be imported.
+    "" when there is none or the store cannot be read. Never raises."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_kol_secretstore", Path(app_dir) / "secretstore.py")
+        if spec is None or spec.loader is None:
+            return ""
+        store = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(store)
+        url = store.get(WEBHOOK_SECRET).strip()
+    except Exception:  # noqa: BLE001  no store, no file, an odd value: the plain-text fallbacks are tried
+        return ""
+    return url if url.startswith("https://") else ""
+
+
 def report_exit(code: int, log_file: Path, app_dir: Path = Path(__file__).resolve().parent) -> bool:
     """For the service runners (service/run.ps1, run.sh) after the app exited with an error: a crash at startup,
     a dependency missing after an update, anything the app could not report itself. The error is the traceback's
-    last line in the log, else the log's last line. Without a readable settings.json the webhook the app last ran
-    with (kept in data/autoreport.json) is used, else the one the release carries (feedback_address.json)."""
+    last line in the log, else the log's last line. The webhook comes from the system's credential store
+    (stored_webhook), else from what an older version left in plain text (settings.json, data/autoreport.json)."""
     state_file = app_dir / "data" / "autoreport.json"
     try:
         settings = json.loads((app_dir / "data" / "settings.json").read_text(encoding="utf-8-sig"))
@@ -384,14 +418,7 @@ def report_exit(code: int, log_file: Path, app_dir: Path = Path(__file__).resolv
     except OSError:
         version = "?"
     who = " ".join(x for x in (ident.get("name") or "", f"<{mail['address']}>" if mail.get("address") else "") if x)
-    # The address a release carries (feedback_address.json, see feedback.py), read here directly: the runners start
-    # this file with python -I, where the app's other modules cannot be imported.
-    try:
-        shipped = json.loads((app_dir / "feedback_address.json").read_text(encoding="utf-8-sig")).get("popo_webhook")
-    except (OSError, ValueError, AttributeError):
-        shipped = ""
-    shipped = shipped.strip() if isinstance(shipped, str) and shipped.strip().startswith("https://") else ""
-    configure(fb.get("popo_webhook") or saved.get("webhook") or shipped, version, state_file,
+    configure(stored_webhook(app_dir) or fb.get("popo_webhook") or saved.get("webhook") or "", version, state_file,
               body_key=fb.get("body_key") or saved.get("body_key") or "message", who=who or saved.get("who") or "")
     try:
         lines = Path(log_file).read_text(encoding="utf-8", errors="replace").splitlines()[-200:]
@@ -439,7 +466,7 @@ def self_healing(value: str) -> bool:
 
 
 class StateWatcher:
-    """Reports each new value of the app's error fields (state["claude_error"], mail errors ...) once: the same
+    """Reports each new value of the app's error fields (state["ai_error"], mail errors ...) once: the same
     error stays on the status bar for hours, a changed one is a new report. A value that could not go out yet (the
     hourly limit, no network) is tried again on the next check.
 
@@ -448,7 +475,7 @@ class StateWatcher:
     Telegram reports and three POPO ones on 2026-10-28, each gone a minute later."""
 
     def __init__(self, names: dict[str, str], clock=wall_clock):
-        self.names = names  # field -> where, e.g. {"claude_error": "AI"}
+        self.names = names  # field -> where, e.g. {"ai_error": "AI"}
         self.seen: dict[str, str] = {}
         self.since: dict[str, float] = {}  # field -> when this outage began
         self.clear: dict[str, int] = {}    # field -> checks in a row without an error

@@ -195,9 +195,9 @@ def test_a_linked_chat_writes_its_runs_to_the_sheet_and_the_transcript(store, tm
     monkeypatch.setattr(app, "sheet_post", posted.append)
     monkeypatch.setattr(app, "CHAT_RECORD", tmp_path / "私信记录")
 
-    async def fake_claude(system, user, schema, model, timeout, files=None):
+    async def fake_ai(system, user, schema, model, timeout, files=None):
         return {"zh": ["你好，价格多少？"]}
-    monkeypatch.setattr(app, "run_claude", fake_claude)
+    monkeypatch.setattr(app, "run_ai", fake_ai)
     store.upsert_conv(KEY, peer_id=PEER, peer_name="PixelFox_")
     store.add_messages(KEY, [msg(1, 60 * 24 * 10, text="ancient"), msg(2, 30, text="Hello, what is the price?"),
                              msg(3, 20, out=True, text="你好，我们按条付费")])
@@ -272,7 +272,7 @@ def test_a_discord_draft_goes_stale_when_they_write_and_is_done_when_our_words_a
 
 
 def test_a_linked_chat_catches_up_from_the_sheets_newest_row(store, tmp_path, monkeypatch):
-    """Rows a Claude session wrote cover what came before them; what came after goes in, once."""
+    """Rows another tool wrote cover what came before them; what came after goes in, once."""
     posted = []
     monkeypatch.setattr(app, "sheet_post", posted.append)
     monkeypatch.setattr(app, "CHAT_RECORD", tmp_path / "私信记录")
@@ -285,9 +285,9 @@ def test_a_linked_chat_catches_up_from_the_sheets_newest_row(store, tmp_path, mo
                                 {"时间": "2099-01-01 00:00", "渠道": "邮件", "摘要": "a mail: another channel"}]}
     monkeypatch.setattr(app, "sheet_get", get)
 
-    async def no_claude(*a, **k):
-        raise app.ClaudeError("offline")
-    monkeypatch.setattr(app, "run_claude", no_claude)
+    async def no_ai(*a, **k):
+        raise app.AIError("offline")
+    monkeypatch.setattr(app, "run_ai", no_ai)
     store.upsert_conv(KEY, peer_id=PEER)
     store.add_messages(KEY, [msg(1, 180, text="covered by the session"), msg(2, 90, text="after the session's row"),
                              msg(3, 10, out=True, text="ours, recent")])
@@ -516,6 +516,7 @@ time.sleep(120)
 """
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="app.py stops popo_sync with taskkill; popo_sync only runs on Windows")
 def test_a_popo_button_that_runs_out_of_time_still_reports_what_it_settled(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "POPO_DECIDE_BASE", 0)
     monkeypatch.setattr(app, "POPO_DECIDE_PER_SHEET", 6)  # two sheets on the card: 12 s, room for a cold start

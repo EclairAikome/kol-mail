@@ -1,8 +1,8 @@
 """Anonymous feedback from the page's 反馈 button to the maintainer's POPO group, through a group robot webhook.
 
-The webhook address comes from settings.json feedback.popo_webhook (the installer's -Feedback, or the 设置 page) or,
-when none is set there, from feedback_address.json, which tools/publish.py writes into every release (never into the
-dev repository's git). Feedback that cannot go out yet (no address, no network, POPO refusing) waits in an outbox on
+The webhook address is the one set by the installer's -Feedback or on the 设置 page, kept in the system's credential
+store (config.SECRET_SETTINGS: feedback_webhook; settings.json feedback.popo_webhook only until it moved there).
+Releases carry no address. Feedback that cannot go out yet (no address, no network, POPO refusing) waits in an outbox on
 this machine and goes out later, oldest first. Nothing identifying goes along: no name, no address, no machine name,
 only the text and the app version."""
 
@@ -19,7 +19,6 @@ import httpx
 
 MAX_CHARS = 2000
 PER_HOUR = 5
-SHIPPED_FILE = "feedback_address.json"  # written by tools/publish.py into the release
 OUTBOX_MAX = 50       # waiting feedback kept on this machine, the newest
 OUTBOX_DAYS = 30      # older waiting feedback is dropped
 LATE_AFTER = 600      # feedback delivered this many seconds after it was written says so
@@ -31,22 +30,11 @@ def valid(url) -> bool:
     return isinstance(url, str) and bool(URL.fullmatch(url.strip()))
 
 
-def shipped_address(app_dir: Path) -> str:
-    """The address the release carries, or "" (none, unreadable, not an https link)."""
-    try:
-        data = json.loads((Path(app_dir) / SHIPPED_FILE).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return ""
-    url = data.get("popo_webhook") if isinstance(data, dict) else ""
-    return url.strip() if valid(url) else ""
-
-
-def address(configured, app_dir: Path) -> tuple[str, str]:
-    """(url, where it came from): settings.json first ("settings"), else the release's file ("release"); ("", "")."""
+def address(configured) -> tuple[str, str]:
+    """(url, "settings") for a usable configured address, else ("", "")."""
     if valid(configured):
         return str(configured).strip(), "settings"
-    shipped = shipped_address(app_dir)
-    return (shipped, "release") if shipped else ("", "")
+    return "", ""
 
 
 class FeedbackError(Exception):

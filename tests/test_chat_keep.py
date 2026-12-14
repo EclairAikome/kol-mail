@@ -53,9 +53,9 @@ def store(tmp_path, record, monkeypatch):
     monkeypatch.setattr(app, "chat_rows_cache", {"at": 9e18, "rows": [], "error": None})
     monkeypatch.setattr(app, "mark_from_internet", lambda path: True)  # as on Windows, whatever runs the test
 
-    async def no_claude(*a, **k):  # 沟通记录 rows go in untranslated: the model is never asked from a test
-        raise app.ClaudeError("offline")
-    monkeypatch.setattr(app, "run_claude", no_claude)
+    async def no_ai(*a, **k):  # 沟通记录 rows go in untranslated: the model is never asked from a test
+        raise app.AIError("offline")
+    monkeypatch.setattr(app, "run_ai", no_ai)
     return s
 
 

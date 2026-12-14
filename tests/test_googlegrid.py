@@ -492,7 +492,7 @@ def test_revoked_authorisation_is_unavailable_and_points_to_the_page(fake):
 
 
 def test_missing_authorisation(fake):
-    (fake.tokens / gg.TOKEN_FILE).unlink()
+    gsheet.secret_store().delete(gg.SECRET)
     with pytest.raises(us.Unavailable, match="还没授权 KOL Mail 访问 Google 表格，请在 设置 → KOL 总表 里重新授权 Google"):
         grid(fake).rows("KOLs")
     status = gg.auth_status(fake.tokens)
@@ -635,13 +635,41 @@ def test_authorize_from_the_settings_page(fake, tmp_path, monkeypatch):
     gg.authorize(tokens, "cid", "csecret", open_browser=False, timeout=20,
                  on_url=lambda url: seen.update(redirect_to(url, code="c0de")))
     assert seen["scope"] == [gg.SCOPE] and seen["code_challenge_method"] == ["S256"]
-    saved = json.loads((tokens / "google-sheets-token.json").read_text(encoding="utf-8"))
-    assert saved["refresh_token"] == "r1" and saved["client_id"] == "cid"
+    # in the system's credential store, never in a file
+    saved = json.loads(gsheet.secret_store().get("google_sheets_token"))
+    assert saved["refresh_token"] == "r1" and saved["client_id"] == "cid" and saved["client_secret"] == "csecret"
+    assert not (tokens / "google-sheets-token.json").exists()
     assert not (tokens / gsheet.TOKEN_FILE).exists()  # kol.py's token is another file
     assert gg.auth_status(tokens) == {"authorized": True, "error": None}
 
 
+def test_a_token_file_from_before_is_read_until_a_save_moves_it(fake, tmp_path):
+    """google-sheets-token.json held the token before 1.3: it still works until it moved into the store (the app's
+    start does that, config.migrate_secrets), and a refresh or a new sign-in never writes it again."""
+    store = gsheet.secret_store()
+    store.delete(gg.SECRET)
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / gg.TOKEN_FILE).write_text(json.dumps({"client_id": "cid", "client_secret": "cs", "refresh_token": "r0",
+                                                  "scope": gg.SCOPE}), encoding="utf-8")
+    assert gg.auth_status(old) == {"authorized": True, "error": None}
+    gg.credentials(old).save({**gg.credentials(old).load(), "access_token": "a1", "expires_at": time.time() + 3600})
+    assert not (old / gg.TOKEN_FILE).exists() and json.loads(store.get(gg.SECRET))["refresh_token"] == "r0"
+
+
+def test_a_token_the_store_cannot_take_is_an_error_not_a_file(fake, tmp_path, monkeypatch):
+    store = gsheet.secret_store()
+
+    def refuse(name, value):
+        raise store.SecretStoreError("Credential Manager write failed (5)")
+    monkeypatch.setattr(store, "put", refuse)
+    with pytest.raises(OSError, match="凭据存储"):
+        gg.credentials(tmp_path).save({"client_id": "cid", "refresh_token": "r2"})
+    assert not (tmp_path / gg.TOKEN_FILE).exists()
+
+
 def test_authorize_declined_timed_out_or_without_the_sheets_permission(fake, tmp_path):
+    gsheet.secret_store().delete(gg.SECRET)  # no earlier sign-in to fall back to
     with pytest.raises(gg.AuthError, match="access_denied"):
         gg.authorize(tmp_path, "cid", "cs", open_browser=False, timeout=20,
                      on_url=lambda url: redirect_to(url, error="access_denied"))
@@ -655,12 +683,12 @@ def test_authorize_declined_timed_out_or_without_the_sheets_permission(fake, tmp
 
 
 def test_refusing_the_sheets_permission_keeps_the_token_that_worked(fake):
-    before = json.loads((fake.tokens / gg.TOKEN_FILE).read_text(encoding="utf-8"))
+    before = json.loads(gg.credentials(fake.tokens).read_text())
     fake.granted = "https://www.googleapis.com/auth/drive.file"
     with pytest.raises(gg.AuthError, match="勾选"):
         gg.authorize(fake.tokens, "cid", "cs", open_browser=False, timeout=20,
                      on_url=lambda url: redirect_to(url, code="c0de"))
-    assert json.loads((fake.tokens / gg.TOKEN_FILE).read_text(encoding="utf-8")) == before
+    assert json.loads(gg.credentials(fake.tokens).read_text()) == before
     assert gg.auth_status(fake.tokens) == {"authorized": True, "error": None}
 
 

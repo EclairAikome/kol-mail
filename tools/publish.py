@@ -2,16 +2,16 @@
 
     python tools/publish.py <public-clone-dir> --author "Name <id+user@users.noreply.github.com>" [--push]
 
-1. Copies every git-tracked file (never data/, never anything untracked) into the clone of the public repo.
+1. Copies every git-tracked file (never data/, never anything untracked) into the clone of the public repo, except
+   the files data/publish-exclude.txt names (one glob per line; the list stays out of git: it names the optional
+   modules of this checkout that releases never carry).
 2. Scans the copy for anything private: the patterns in data/publish-denylist.txt (one regex per line; the list
    itself stays out of git because it names the private strings), plus built-in checks for tokens, webhooks,
    Windows user folders, e-mail addresses that are not example ones and binary files (PNG pictures, and an .ico
    made of them, are allowed when they hold nothing but the picture: no text, EXIF or other metadata chunks). Any
    hit stops the release.
-2b. Writes feedback_address.json, the POPO robot address every copy's 反馈 button and automatic reports use when its
-   settings.json names none (feedback.py): from --feedback, else this checkout's data/settings.json. It is the one
-   file the scan lets hold a webhook address, and only that. Without an address the release stops (--no-feedback to
-   release without one). The address becomes public with the release: the owner chose that (2026-12-05).
+   A release carries no robot address, token or other secret: the colleague kit hands the feedback address to the
+   installer, which keeps it in the system's credential store (1.3, the owner's decision for the security review).
 3. Writes MANIFEST.json (SHA-256 of every file) and MANIFEST.sig, signed with data/release-signing-key.pem. The
    updater on colleagues' machines only installs releases whose signature matches the pinned public key.
 4. Commits as "Release vX.Y.Z" (version from VERSION) with the given author and, with --push, pushes and tags it.
@@ -37,7 +37,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import feedback  # noqa: E402
 import updater  # noqa: E402
 
 BUILTIN = [
@@ -60,7 +59,7 @@ ALLOWED_EMAIL = re.compile(
     r"|^(a|li|li2|name)@163\.com$|^li@qq\.com$|^a@icloud\.com$|^x@outlook\.com$"
     # an address on a video site's domain must not be read as a link to it (tests/test_materials.py)
     r"|^gamer@youtube\.com$"
-    r"|@users\.noreply\.github\.com$|^noreply@anthropic\.com$"
+    r"|@users\.noreply\.github\.com$"
     r"|^git@github\.com$", re.IGNORECASE)  # GitHub's SSH address in a repository URL, nobody's mailbox
 TEXT_SUFFIXES = {".py", ".md", ".txt", ".json", ".html", ".js", ".css", ".ps1", ".cmd", ".toml", ".cfg", ".ini", ".sh",
                  ".yml", ".yaml", ""}
@@ -128,43 +127,26 @@ def ico_problem(raw: bytes) -> str | None:
     return None if pos == len(raw) else "图片结尾后面还藏着别的数据"
 
 
-def release_feedback(option: str) -> str:
-    """The robot address the release carries: --feedback, else this checkout's data/settings.json, else ""."""
-    url = (option or "").strip()
-    if not url:
-        try:
-            settings = __import__("json").loads((ROOT / "data" / "settings.json").read_text(encoding="utf-8-sig"))
-            url = str(((settings or {}).get("feedback") or {}).get("popo_webhook") or "").strip()
-        except (OSError, ValueError, AttributeError):
-            url = ""
-    if url and not feedback.valid(url):
-        sys.exit("反馈地址要是完整的 https:// 链接")
-    return url
+# Optional AI backend modules (llm.load_backends) and their tests never go out, wherever they sit.
+ALWAYS_EXCLUDED = ["aibackend_*.py", "*/aibackend_*.py", "tests/test_aibackend_*.py", "*/test_aibackend_*.py"]
 
 
-def ship_feedback(clone: Path, url: str) -> str:
-    """Write the address into the export; returns the file's path in it."""
-    import json
-    (clone / feedback.SHIPPED_FILE).write_text(json.dumps({"popo_webhook": url}, ensure_ascii=False) + "\n",
-                                               encoding="utf-8")
-    return feedback.SHIPPED_FILE
-
-
-def shipped_text(text: str) -> tuple[str, str | None]:
-    """feedback_address.json as the scan reads it: the one address taken out, or why the file may not go out."""
-    import json
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return text, "不是 JSON"
-    if not isinstance(data, dict) or set(data) != {"popo_webhook"} or not feedback.valid(data["popo_webhook"]):
-        return text, "只能有一个 popo_webhook 的 https 地址"
-    return text.replace(data["popo_webhook"], ""), None
+def excluded_patterns() -> list[str]:
+    """Globs of tracked files a release leaves out: ALWAYS_EXCLUDED plus data/publish-exclude.txt (one per line,
+    # comments), which must exist: a checkout without it does not release (it would not know what to leave out)."""
+    f = ROOT / "data" / "publish-exclude.txt"
+    if not f.exists():
+        sys.exit(f"缺少 {f}（每行一个发布时要排除的文件通配符，可以只写注释）。没有它不发布。")
+    own = [l.strip() for l in f.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
+    return ALWAYS_EXCLUDED + own
 
 
 def tracked() -> list[str]:
+    import fnmatch
     out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
-    return [p for p in out.decode("utf-8").split("\0") if p and not p.startswith("data/")]
+    skip = excluded_patterns()
+    return [p for p in out.decode("utf-8").split("\0") if p and not p.startswith("data/")
+            and not any(fnmatch.fnmatchcase(p, g) for g in skip)]
 
 
 def scan(base: Path, files: list[str]) -> list[str]:
@@ -198,10 +180,6 @@ def scan(base: Path, files: list[str]) -> list[str]:
         if rel in SKIP_SELF:
             continue
         text = raw.decode("utf-8", errors="replace")
-        if rel == feedback.SHIPPED_FILE:
-            text, problem = shipped_text(text)
-            if problem:
-                hits.append(f"{rel}: {problem}")
         for n, line in enumerate(text.splitlines(), 1):
             for rule in rules:
                 if rule.search(line):
@@ -268,8 +246,6 @@ def main():
     ap.add_argument("clone", type=Path)
     ap.add_argument("--author", required=True, help='"Name <id+user@users.noreply.github.com>"')
     ap.add_argument("--push", action="store_true")
-    ap.add_argument("--feedback", default="", help="POPO 机器人地址；不给就用本仓库 data/settings.json 里的")
-    ap.add_argument("--no-feedback", action="store_true", help="发一个不带反馈地址的版本")
     a = ap.parse_args()
     clone = a.clone.resolve()
     if not (clone / ".git").exists():
@@ -285,10 +261,6 @@ def main():
     if tags:
         sys.exit(f"v{version} 已经发布过，发布新版本先改 VERSION")
     files = tracked()
-    feedback_url = "" if a.no_feedback else release_feedback(a.feedback)
-    if not feedback_url and not a.no_feedback:
-        sys.exit("没有反馈地址：加 --feedback <POPO 机器人地址>，或在本仓库 data/settings.json 的 feedback.popo_webhook "
-                 "里配好；确实不要就加 --no-feedback")
     for item in clone.iterdir():  # the export is exactly the tracked files: removed files disappear too
         if item.name != ".git":
             shutil.rmtree(item) if item.is_dir() else item.unlink()
@@ -296,8 +268,6 @@ def main():
         target = clone / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, target)
-    if feedback_url:
-        files.append(ship_feedback(clone, feedback_url))
     hits = scan(clone, files)
     if hits:
         print("\n".join(hits))

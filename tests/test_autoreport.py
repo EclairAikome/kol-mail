@@ -98,6 +98,26 @@ def test_the_webhook_and_other_credentials_are_masked_wherever_they_appear(sent)
         assert secret not in text, secret
 
 
+def test_email_addresses_keep_only_their_first_letter_and_domain(sent):
+    """KOLs' and colleagues' addresses in the log lines, the error and the details go out as k***@example.com; the
+    环境 line still names whose machine it is."""
+    autoreport.note_log("10:00 sent reply to kol.creator+yt@mail.example.com (thread 42)")
+    autoreport.report("邮箱连接", "LOGIN failed for colleague@company.example.com",
+                      "Traceback ...\nsmtplib.SMTPRecipientsRefused: {'Some.One@sub.mail.example.org': (550, b'no')}",
+                      wait=True)
+    [text] = sent
+    for address in ("kol.creator+yt@mail.example.com", "colleague@company.example.com", "Some.One@sub.mail.example.org"):
+        assert address not in text, address
+    assert "k***@mail.example.com" in text and "c***@company.example.com" in text and "S***@sub.mail.example.org" in text
+    assert "环境：" in text and "Me <me@example.com>" in text  # the reporter's own line stays as it is
+
+
+def test_masking_an_address_twice_changes_nothing_more():
+    once = autoreport.mask("from a@b.example.org and bob.smith@uk.example.net, not a handle @someone or x@y")
+    assert once == "from a***@b.example.org and b***@uk.example.net, not a handle @someone or x***@y"
+    assert autoreport.mask(once) == once
+
+
 def test_ids_that_change_every_time_are_one_error():
     assert autoreport.signature("AI", "case 8f3a9c1b not found") == autoreport.signature("AI", "case 1d2e3f4a not found")
     assert autoreport.signature("AI", "case 8f3a9c1b not found") != autoreport.signature("AI", "case 8f3a9c1b sent")
@@ -157,7 +177,7 @@ def test_what_one_night_sent_the_group_now_gets_a_likely_cause():
             ("有改动没写进总表：x@y.com: Unavailable: POPO 返回错误 500：下游服务调用失败, HTTP -1", "KOL 总表",
              "服务器临时出错"),
             ("AI 账号的用量到上限了：…（原始信息：You've hit your monthly spend limit · raise it at "
-             "https://claude.ai/settings/usage）", "AI", "调高上限")]:
+             "the account usage page）", "AI", "调高上限")]:
         assert words in autoreport.diagnose(error, where), error
 
 
@@ -269,20 +289,20 @@ def test_a_long_report_is_cut_but_keeps_its_version(sent):
 
 
 def test_the_status_watcher_reports_each_new_error_once(sent):
-    w = autoreport.StateWatcher({"claude_error": "AI", "sheet_error": "KOL 总表"})
-    assert w.check({"claude_error": "CodeMaker 没登录", "sheet_error": None}) == ["claude_error"]
-    assert w.check({"claude_error": "CodeMaker 没登录", "sheet_error": None}) == []  # still showing: not again
-    assert w.check({"claude_error": None, "sheet_error": "Excel 正忙"}) == ["sheet_error"]
+    w = autoreport.StateWatcher({"ai_error": "AI", "sheet_error": "KOL 总表"})
+    assert w.check({"ai_error": "CodeMaker 没登录", "sheet_error": None}) == ["ai_error"]
+    assert w.check({"ai_error": "CodeMaker 没登录", "sheet_error": None}) == []  # still showing: not again
+    assert w.check({"ai_error": None, "sheet_error": "Excel 正忙"}) == ["sheet_error"]
     autoreport.flush(10)
     assert len(sent) == 2
 
 
 def test_the_status_watcher_tries_again_what_could_not_go_out(sent, monkeypatch):
-    w = autoreport.StateWatcher({"claude_error": "AI"})
+    w = autoreport.StateWatcher({"ai_error": "AI"})
     monkeypatch.setattr(autoreport, "PER_HOUR", 0)  # the hourly limit is reached
-    assert w.check({"claude_error": "CodeMaker 没登录"}) == []
+    assert w.check({"ai_error": "CodeMaker 没登录"}) == []
     monkeypatch.setattr(autoreport, "PER_HOUR", 30)
-    assert w.check({"claude_error": "CodeMaker 没登录"}) == ["claude_error"]
+    assert w.check({"ai_error": "CodeMaker 没登录"}) == ["ai_error"]
 
 
 def test_an_app_that_exits_with_an_error_is_reported_with_its_traceback(monkeypatch, tmp_path):
@@ -303,11 +323,19 @@ def test_an_app_that_exits_with_an_error_is_reported_with_its_traceback(monkeypa
     assert "【KOL Mail 自动报错 · 程序退出】" in text and "错误：ModuleNotFoundError: No module named 'uvicorn'" in text
     assert "依赖缺失" in text and "Me <me@example.com>" in text and text.endswith("(版本 0.4.1)")
     assert not autoreport.report_exit(1, log, app)  # the runner restarts it every 15 s: once is enough
-    # a settings.json broken badly enough to crash the app: the webhook the app last ran with is used
+    # the webhook is never kept in data/autoreport.json, only in the system's credential store
+    assert HOOK not in (app / "data" / "autoreport.json").read_text(encoding="utf-8")
+    # a settings.json broken badly enough to crash the app: the webhook comes from the credential store, read
+    # through the app folder's own secretstore.py (the runners start autoreport.py with python -I)
+    import secretstore
+    shutil.copy(ROOT / "secretstore.py", app / "secretstore.py")
+    monkeypatch.setenv("KOL_MAIL_DATA", str(app / "data"))  # the scope the app folder's own store has
+    secretstore.put("feedback_webhook", HOOK)
     (app / "data" / "settings.json").write_text("{ broken", encoding="utf-8")
     log.write_text("starting\nsomething went wrong at startup\n", encoding="utf-8")
     assert autoreport.report_exit(1, log, app)
     assert "KOL Mail 退出了，退出码 1：something went wrong at startup" in out[-1]
+    assert autoreport._cfg["webhook"] == HOOK
     autoreport.configure("", "?", None)
 
 
@@ -573,3 +601,13 @@ def test_the_mac_installer_reports_nothing_on_a_ci_runner(robot, tmp_path):
                         "--dir", str(tmp_path / "kol"), "--no-open", "--feedback", url],
                        capture_output=True, timeout=180, stdin=subprocess.DEVNULL, env=env)
     assert r.returncode != 0 and got == []
+
+
+def test_unusual_addresses_and_tokens_are_masked_too():
+    """2026-12-14 review: addresses with non-ASCII names, apostrophes, quoted names, spelled-out @ signs, bare hosts,
+    and Google tokens must not leave the machine."""
+    for raw, gone in [("müller@example.com", "müller"), ("o'brien@example.com", "o'brien"),
+                      ("kol%40mail.example.com", "kol%40"), ('"john doe"@x.example.com', "john doe"),
+                      ("k\uff20mail.example.com", "k\uff20"), ("joe@localhost", "joe@"),
+                      ("ya29.abcdefghijklmnopqrstuvwxyz", "abcdefghij"), ("password is hunter2xyz", "hunter2")]:
+        assert gone not in autoreport.mask(raw), raw

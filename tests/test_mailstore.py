@@ -94,7 +94,7 @@ def test_a_text_only_read_of_the_same_mail_keeps_its_whole_form_but_another_mail
 
 def test_a_summary_round_trips(tmp_path):
     s = mailstore.Store(tmp_path / "m.sqlite3")
-    s.put_summary("me", "kol@kol.example.com", {"now_zh": "在谈价"}, ["<1@x>", "<2@x>"], "claude-sonnet-5-5")
+    s.put_summary("me", "kol@kol.example.com", {"now_zh": "在谈价"}, ["<1@x>", "<2@x>"], "gpt-6.2-sol")
     got = s.summary("me", "kol@kol.example.com")
     assert got["data"]["now_zh"] == "在谈价" and got["covers"] == ["<1@x>", "<2@x>"] and got["state"] == "ok"
 

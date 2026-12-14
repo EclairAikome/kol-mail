@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-MODELS = ["codemaker/gpt-5.6-terra", "codemaker/gpt-6.1-sol", "openai/gpt-6.1-sol"]
+MODELS = ["codemaker/gpt-6.1-terra", "codemaker/gpt-6.2-sol"]
 
 
 def install(folder: Path, version: str, log: Path, delete_seconds: float) -> Path:

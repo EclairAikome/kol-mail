@@ -426,7 +426,7 @@ def test_a_broken_hand_made_checkout_is_not_replaced_by_an_install(world):
 
 def test_owner_checkout_reads_as_installed_and_logged_in_and_stays_untouched(world):
     checkout = world.install_component(world.tmp / "telegram-mcp-owner")
-    owner_env = f"TELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n{SS}=claude-code-session\n"
+    owner_env = f"TELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n{SS}=other-tool-session\n"
     (checkout / ".env").write_text(owner_env, encoding="utf-8")
     world.settings.write_text(json.dumps({"paths": {"telegram_mcp": str(checkout)}}), encoding="utf-8")
     (world.data / "telegram").mkdir()
@@ -446,7 +446,7 @@ def test_owner_checkout_reads_as_installed_and_logged_in_and_stays_untouched(wor
     assert world.setup.backend_env() == {}  # the checkout's .env keeps supplying the API keys, as before
     assert (checkout / ".env").read_text(encoding="utf-8") == owner_env and session_file.read_bytes() == before
     assert not (world.data / "telegram" / "me.json").exists()
-    assert "claude-code-session" not in json.dumps(s) and API_HASH not in json.dumps(s)
+    assert "other-tool-session" not in json.dumps(s) and API_HASH not in json.dumps(s)
     (whoami,) = world.helpers
     assert whoami.mode == "whoami" and whoami.env == {"TELEGRAM_API_ID": API_ID, "TELEGRAM_API_HASH": API_HASH,
                                                       "TELEGRAM_SESSION_STRING": "kol-mail-session"}
@@ -552,8 +552,10 @@ def test_login_with_code_and_password_writes_env_and_me_and_leaks_nothing(world)
     helper = world.helpers[0]
     assert helper.sent[0] == {"cmd": "start", "api_id": 12345, "api_hash": API_HASH, "phone": PHONE}
     assert helper.sent[2] == {"cmd": "code", "code": "22222"} and helper.closed
-    assert env.read_bytes() == (b"# my note\r\nOTHER=1\r\nTELEGRAM_SESSION_STRING=" + SESSION.encode()
-                                + b"\r\nTELEGRAM_API_ID=12345\r\nTELEGRAM_API_HASH=" + API_HASH.encode() + b"\r\n")
+    # into the system's credential store; the .env an older version wrote is gone
+    assert tgsetup.secretstore.get(tgsetup.SECRET) == (f"# my note\r\nOTHER=1\r\n{SS}={SESSION}\r\n"
+                                                       f"TELEGRAM_API_ID=12345\r\nTELEGRAM_API_HASH={API_HASH}\r\n")
+    assert not env.exists()
     assert json.loads((world.data / "telegram" / "me.json").read_text(encoding="utf-8")) == LOGGED_IN_ME
     assert s["logged_in"] is True and s["me"] == LOGGED_IN_ME and s["login"] == {"step": None}
     assert world.events == ["helper:login", "changed"]
@@ -561,10 +563,10 @@ def test_login_with_code_and_password_writes_env_and_me_and_leaks_nothing(world)
     for secret in (SESSION, API_HASH, "hunter2-secret", "22222", "13812345678"):
         assert all(secret not in t for t in texts), secret
         assert all(secret not in line for line in world.logs), secret
-    # on disk: the session and the hash in .env only, the password, the code and the phone nowhere
+    # on disk: none of it, neither the session and the hash nor the password, the code and the phone
     for path in (p for p in world.tmp.rglob("*") if p.is_file()):
         content = path.read_bytes()
-        for secret in ("hunter2-secret", "22222", "13812345678") + (() if path == env else (SESSION, API_HASH)):
+        for secret in ("hunter2-secret", "22222", "13812345678", SESSION, API_HASH):
             assert secret.encode() not in content, (path, secret)
 
 
@@ -573,10 +575,10 @@ def test_a_login_that_cannot_be_saved_is_ended_on_telegram(world, monkeypatch):
     world.fake_helpers()
     world.script = lambda msg: ({"ok": True, "logged_out": True} if msg is None else login_script(msg))
 
-    def refuse(path, changes):
-        raise PermissionError("locked by another program")
+    def refuse(name, value):
+        raise tgsetup.secretstore.SecretStoreError("Credential Manager write failed (5)")
 
-    monkeypatch.setattr(tgsetup, "write_env", refuse)
+    monkeypatch.setattr(tgsetup.secretstore, "put", refuse)
     with world.client() as c:
         c.post("/api/telegram/login/start", json={"api_id": API_ID, "api_hash": API_HASH, "phone": PHONE})
         c.post("/api/telegram/login/code", json={"code": "22222"})
@@ -585,6 +587,7 @@ def test_a_login_that_cannot_be_saved_is_ended_on_telegram(world, monkeypatch):
     logout = world.helpers[1]
     assert logout.mode == "logout" and logout.env["TELEGRAM_SESSION_STRING"] == SESSION and logout.closed
     assert "changed" not in world.events
+    assert not (world.data / "telegram" / ".env").exists()  # never written to a file instead
 
 
 def test_saved_api_keys_are_used_when_both_fields_are_left_empty(world):
@@ -665,8 +668,7 @@ def logged_in(world):
     world.install_component()
     (world.data / "telegram").mkdir()
     env = world.data / "telegram" / ".env"
-    env.write_text(f"OTHER=1\n{SS}={SESSION}\nTELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n",
-                   encoding="utf-8")
+    env.write_bytes(f"OTHER=1\n{SS}={SESSION}\nTELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n".encode())
     (world.data / "telegram" / "me.json").write_text(json.dumps(LOGGED_IN_ME), encoding="utf-8")
     world.fake_helpers()
     return env
@@ -679,7 +681,8 @@ def test_logout_ends_the_session_on_telegram_and_keeps_the_api_keys(world):
         r = c.post("/api/telegram/logout")
         s = c.get("/api/telegram/status").json()
     assert r.status_code == 200 and r.json() == {"ok": True, "remote": True, "note": ""}
-    assert env.read_text(encoding="utf-8") == f"OTHER=1\nTELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n"
+    assert tgsetup.secretstore.get(tgsetup.SECRET) == f"OTHER=1\nTELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n"
+    assert not env.exists()
     assert not (world.data / "telegram" / "me.json").exists()
     assert world.events == ["changed", "helper:logout"]  # the backend lets go of the session first
     helper = world.helpers[0]
@@ -695,7 +698,34 @@ def test_logout_that_telegram_did_not_take_still_forgets_here_and_says_so(world)
     with world.client() as c:
         r = c.post("/api/telegram/logout")
     assert r.json()["remote"] is False and "设备" in r.json()["note"]
-    assert "TELEGRAM_SESSION_STRING" not in env.read_text(encoding="utf-8")
+    assert "TELEGRAM_SESSION_STRING" not in tgsetup.secretstore.get(tgsetup.SECRET) and not env.exists()
+
+
+def test_a_login_in_the_credential_store_is_used_and_beats_an_old_file(world):
+    """Since 1.3 the login lives in the system's credential store; a .env left beside it is not read."""
+    world.install_component()
+    tgsetup.secretstore.put(tgsetup.SECRET, f"{SS}={SESSION}\nTELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n")
+    (world.data / "telegram").mkdir()
+    (world.data / "telegram" / ".env").write_text(f"{SS}=stale-session-from-before\n", encoding="utf-8")
+    assert world.setup.session() == SESSION
+    assert world.setup.backend_env() == {"TELEGRAM_API_ID": API_ID, "TELEGRAM_API_HASH": API_HASH}
+    assert world.setup.status()["logged_in"] is True
+
+
+def test_a_logout_the_store_cannot_take_still_forgets_the_old_file(world, monkeypatch):
+    """The store unavailable and the login still in the .env of an older version: logging out removes it there
+    (forgetting a secret needs no store); nothing else is written to a file."""
+    env = logged_in(world)
+    world.script = lambda msg: {"ok": True, "logged_out": True}
+
+    def refuse(name, value):
+        raise tgsetup.secretstore.SecretStoreError("Credential Manager write failed (5)")
+    monkeypatch.setattr(tgsetup.secretstore, "put", refuse)
+    with world.client() as c:
+        r = c.post("/api/telegram/logout")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert env.read_text(encoding="utf-8") == f"OTHER=1\nTELEGRAM_API_ID={API_ID}\nTELEGRAM_API_HASH={API_HASH}\n"
+    assert world.setup.session() is None
 
 
 def test_logout_cancels_a_login_in_flight(world):
@@ -742,7 +772,7 @@ def test_helper_talks_json_lines_and_one_that_hangs_or_dies_is_handled(tmp_path,
 
 def test_the_helper_gets_only_the_telegram_settings_of_its_own_run(world, monkeypatch):
     repo = world.install_component()
-    monkeypatch.setenv("TELEGRAM_SESSION_STRING", "claude-code-session")
+    monkeypatch.setenv("TELEGRAM_SESSION_STRING", "other-tool-session")
     monkeypatch.setenv("TELEGRAM_API_HASH", "f" * 32)
     seen = {}
 
@@ -755,7 +785,7 @@ def test_the_helper_gets_only_the_telegram_settings_of_its_own_run(world, monkey
     assert seen["args"] == (str(tgsetup.venv_python(repo)), "-I", str(tgsetup.HELPER), "logout")
     env = seen["kwargs"]["env"]
     assert env["TELEGRAM_SESSION_STRING"] == SESSION and "TELEGRAM_API_HASH" not in env
-    assert "claude-code-session" not in json.dumps(env)
+    assert "other-tool-session" not in json.dumps(env)
     assert seen["kwargs"]["stderr"] == asyncio.subprocess.DEVNULL
 
 
